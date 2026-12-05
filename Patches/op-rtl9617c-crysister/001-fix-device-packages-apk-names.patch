@@ -1,0 +1,53 @@
+From: OpenWrt-CI2 <ci@local>
+Subject: [PATCH] rtl9617c: fix DEVICE_PACKAGES names and add FTTR for TYFZA1
+
+基于 crysister/rtl9617c-immortalwrt master 1c9d7fda（2026-12-04）的 Makefile 生成。
+1) feeds/packages 已把 mtr 拆成 mtr-nojson / mtr-json，把 conntrack-tools
+   拆成 conntrack / conntrackd。DEVICE_PACKAGES 里仍写旧包名，镜像组装时
+   apk add 报 "no such package"，导致编译失败。改成新包名，覆盖全部 3 个机型。
+2) TYFZA1 是天翼 FTTR 主网关，按机型加入 luci-app-fttr（依赖 openwrt-fttr，
+   在 TARGET_rtl9617c 下 FTTR_PLATFORM_TIANYI_TYFZA1 默认选中）。PT1500 不加。
+
+---
+diff --git a/target/linux/rtl9617c/image/Makefile b/target/linux/rtl9617c/image/Makefile
+index 6b209a7..3106d53 100644
+--- a/target/linux/rtl9617c/image/Makefile
++++ b/target/linux/rtl9617c/image/Makefile
+@@ -32,8 +32,8 @@ define Device/youhua_pt1500_h10_2p5g
+ 	luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \
+ 	luci-i18n-package-manager-zh-cn luci-i18n-rtl9617c-pon-zh-cn \
+ 	luci-i18n-rtl9617c-qos-v2-zh-cn luci-i18n-rtl9617c-pe-zh-cn luci-mod-system \
+-	uhttpd uhttpd-mod-ubus iperf3 ethtool ip-full tc curl htop openssl-util mtr socat \
+-	conntrack-tools
++	uhttpd uhttpd-mod-ubus iperf3 ethtool ip-full tc curl htop openssl-util mtr-nojson socat \
++	conntrack
+ endef
+ TARGET_DEVICES += youhua_pt1500_h10_2p5g
+ 
+@@ -48,8 +48,8 @@ define Device/youhua_pt1500_h01_2p5g
+ 	kmod-gpio-button-hotplug luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \
+ 	luci-i18n-package-manager-zh-cn luci-i18n-rtl9617c-pon-zh-cn \
+ 	luci-i18n-rtl9617c-qos-v2-zh-cn luci-i18n-rtl9617c-pe-zh-cn luci-mod-system \
+-	uhttpd uhttpd-mod-ubus iperf3 ethtool ip-full tc curl htop openssl-util mtr socat \
+-	conntrack-tools
++	uhttpd uhttpd-mod-ubus iperf3 ethtool ip-full tc curl htop openssl-util mtr-nojson socat \
++	conntrack
+ endef
+ TARGET_DEVICES += youhua_pt1500_h01_2p5g
+ 
+@@ -64,9 +64,9 @@ define Device/tianyi_tyfza1_2p5g
+ 	kmod-gpio-button-hotplug luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn \
+ 	luci-i18n-package-manager-zh-cn luci-i18n-rtl9617c-pon-zh-cn \
+ 	luci-i18n-rtl9617c-qos-v2-zh-cn luci-i18n-rtl9617c-pe-zh-cn luci-mod-system \
+-	uhttpd uhttpd-mod-ubus iperf3 ethtool ip-full tc curl htop openssl-util mtr socat \
+-	conntrack-tools wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe \
+-	kmod-rtl9617c-wfo
++	uhttpd uhttpd-mod-ubus iperf3 ethtool ip-full tc curl htop openssl-util mtr-nojson socat \
++	conntrack wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe \
++	kmod-rtl9617c-wfo luci-app-fttr luci-i18n-fttr-zh-cn
+ endef
+ TARGET_DEVICES += tianyi_tyfza1_2p5g
+ 
+-- 
+2.55.0.windows.3
+

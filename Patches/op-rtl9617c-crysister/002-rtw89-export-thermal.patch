@@ -1,0 +1,77 @@
+diff --git a/package/kernel/mac80211/patches/rtl/107-wifi-rtw89-export-thermal.patch b/package/kernel/mac80211/patches/rtl/107-wifi-rtw89-export-thermal.patch
+new file mode 100644
+--- /dev/null
++++ b/package/kernel/mac80211/patches/rtl/107-wifi-rtw89-export-thermal.patch
+@@ -0,0 +1,72 @@
++From: OpenWrt-CI <ci@example.com>
++Subject: [PATCH] wifi: rtw89: export thermal value via sysfs for temperature display
++
++Reuse chip get_thermal() to expose a read-only wifi_temperature attribute
++on the PCI device, so userspace (autocore tempinfo) can display WiFi temp.
++Based on backports 7.2 + rtl 100-106 patches.
++
++---
++
++--- a/drivers/net/wireless/realtek/rtw89/core.c
+++++ b/drivers/net/wireless/realtek/rtw89/core.c
++@@ -1,6 +1,7 @@
++ // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
++ /* Copyright(c) 2019-2020  Realtek Corporation
++  */
+++#include <linux/device.h>
++ #include <linux/ip.h>
++ #include <linux/sort.h>
++ #include <linux/udp.h>
++@@ -7742,6 +7743,33 @@
++ static inline void rtw89_ap_led_unregister(struct rtw89_dev *rtwdev) {}
++ #endif
++ 
+++/* RTL9617C: export rtw89 chip thermal value as read-only sysfs attribute.
+++ * Reuses the driver's own get_thermal() (RR_TM sensor). The raw thermal
+++ * value is on the same scale as thermal_th (roughly degrees Celsius),
+++ * un-calibrated by EEPROM trim on this backports version.
+++ */
+++static ssize_t wifi_temperature_show(struct device *dev,
+++				     struct device_attribute *attr, char *buf)
+++{
+++	struct ieee80211_hw *hw = dev_get_drvdata(dev);
+++	struct rtw89_dev *rtwdev;
+++	u8 th, th_max = 0;
+++	int i;
+++
+++	if (!hw || !hw->priv)
+++		return -ENODEV;
+++	rtwdev = hw->priv;
+++
+++	for (i = 0; i < rtwdev->chip->rf_path_num; i++) {
+++		th = rtw89_chip_get_thermal(rtwdev, i);
+++		if (th > th_max)
+++			th_max = th;
+++	}
+++
+++	return sysfs_emit(buf, "%u\n", th_max);
+++}
+++static DEVICE_ATTR_RO(wifi_temperature);
+++
++ int rtw89_core_register(struct rtw89_dev *rtwdev)
++ {
++ 	int ret;
++@@ -7757,12 +7785,18 @@
++ 	rtw89_wfo_debugfs_init(rtwdev, rtwdev->hw->wiphy->debugfsdir);
++ 	rtw89_ap_led_register(rtwdev);
++ 
+++	ret = device_create_file(rtwdev->dev, &dev_attr_wifi_temperature);
+++	if (ret)
+++		rtw89_warn(rtwdev, "failed to create wifi_temperature sysfs (%d)", ret);
+++
++ 	return 0;
++ }
++ EXPORT_SYMBOL(rtw89_core_register);
++ 
++ void rtw89_core_unregister(struct rtw89_dev *rtwdev)
++ {
+++	device_remove_file(rtwdev->dev, &dev_attr_wifi_temperature);
+++
++ 	rtw89_ap_led_unregister(rtwdev);
++ 	rtw89_core_unregister_hw(rtwdev);
++ 
