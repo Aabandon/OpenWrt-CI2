@@ -1,0 +1,38 @@
+name: Test Prune Releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: '每个平台保留数量'
+        required: false
+        default: '2'
+        type: string
+      dry_run:
+        description: '只预览不删除（推荐先 true 验证）'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # =======================================================================
+      # 1. 检出脚本
+      # =======================================================================
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # =======================================================================
+      # 2. 按平台分组预览/清理 Release（dry_run=true 只打印将删除的 tag）
+      # =======================================================================
+      - name: Prune releases per platform
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: bash .github/scripts/prune-releases-by-platform.sh "${{ inputs.keep }}"

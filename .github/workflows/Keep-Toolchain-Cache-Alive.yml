@@ -1,0 +1,42 @@
+name: Keep Toolchain Cache Alive
+
+# actions/cache 的条目 7 天无人访问即回收。缓存按平台分组（前缀 toolchain-v3-<BOARD>-<SUBTARGET>-），
+# 这里每 5 天对每个平台做一次“前缀恢复”，刷新 lastAccessedAt，避免长期不跑的平台缓存被清掉。
+# 只恢复不重新保存（restore 会刷新访问时间），耗时几秒。
+
+on:
+  schedule:
+    - cron: '17 3 */5 * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # prefix 与各平台 OpenWrt-CORE 算出的 cache prefix 一致
+          - name: an758x
+            prefix: toolchain-v3-airoha-
+          - name: rtl9617c
+            prefix: toolchain-v3-rtl9617c-
+          - name: zx279133
+            prefix: toolchain-v3-zte-
+    steps:
+      - name: Touch cache (${{ matrix.name }})
+        uses: actions/cache/restore@v5
+        with:
+          # 路径随意，关键是命中并访问这条缓存；用一个一定存在的空目录避免报错
+          path: .cache-keepalive
+          key: ${{ matrix.prefix }}__never_match__
+          restore-keys: ${{ matrix.prefix }}

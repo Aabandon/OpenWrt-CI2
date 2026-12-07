@@ -1,0 +1,63 @@
+#Skyworth SK-D849N
+# ============================================================
+# op-zx279133-fxfall —— fxfall/ZWRT（ZX279133 PON 光猫，master）
+#
+# 源码没有 configs/*.config，本文件即完整目标配置，核心直接 make defconfig。
+# 与另外两个平台共用 OpenWrt-CORE.yml / Scripts，差异只在平台目录。
+# ============================================================
+
+# ---------------- 目标平台 ----------------
+CONFIG_TARGET_zte=y
+CONFIG_TARGET_zte_zx279133=y
+CONFIG_TARGET_BOARD="zte"
+CONFIG_TARGET_SUBTARGET="zx279133"
+CONFIG_TARGET_ARCH_PACKAGES="aarch64_cortex-a53"
+
+# ---------------- 机型：仅 Skyworth SK-D849N CU ----------------
+# 单机型，关闭 MULTI_PROFILE/PER_DEVICE_ROOTFS，避免多机型合包。
+CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d849n-cu=y
+CONFIG_PACKAGE_luci-app-zte-iptv=y
+CONFIG_PACKAGE_kmod-mt7915e=y
+CONFIG_PACKAGE_kmod-mt7916-firmware=y
+
+# ---------------- 通用插件 ------------------
+CONFIG_PACKAGE_luci=y
+CONFIG_PACKAGE_luci-theme-argon=y
+CONFIG_PACKAGE_luci-app-argon-config=y
+CONFIG_PACKAGE_luci-theme-aurora=y
+CONFIG_PACKAGE_luci-app-aurora-config=y
+CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+CONFIG_PACKAGE_luci-app-firewall=y
+CONFIG_PACKAGE_luci-app-package-manager=y
+CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y
+CONFIG_PACKAGE_luci-proto-ipv6=y
+CONFIG_PACKAGE_luci-proto-ppp=y
+CONFIG_LUCI_LANG_zh_Hans=y
+CONFIG_PACKAGE_uhttpd=y
+CONFIG_PACKAGE_uhttpd-mod-ubus=y
+CONFIG_PACKAGE_ca-certificates=y
+CONFIG_PACKAGE_zlib=y
+CONFIG_PACKAGE_ucode-mod-math=y
+CONFIG_PACKAGE_zoneinfo-core=y
+CONFIG_PACKAGE_zoneinfo-asia=y
+CONFIG_PACKAGE_coremark=y
+CONFIG_PACKAGE_kmod-mtd-rw=y
+CONFIG_PACKAGE_nand-utils=y
+CONFIG_PACKAGE_luci-app-upnp=y
+CONFIG_PACKAGE_luci-i18n-upnp-zh-cn=y
+CONFIG_PACKAGE_luci-app-diskman=y
+CONFIG_PACKAGE_luci-app-vlmcsd=y
+CONFIG_PACKAGE_luci-app-ttyd=y
+CONFIG_PACKAGE_luci-app-ramfree=y
+CONFIG_PACKAGE_luci-app-ddns-go=y
+CONFIG_PACKAGE_luci-app-lucky=y
+CONFIG_PACKAGE_luci-app-wol=y
+CONFIG_PACKAGE_python3=y
+CONFIG_PACKAGE_python3-requests=y
+CONFIG_PACKAGE_curl=y
+CONFIG_PACKAGE_ca-bundle=y
+CONFIG_PACKAGE_gzip=y
+CONFIG_PACKAGE_luci-app-samba4=y
+CONFIG_PACKAGE_luci-app-rtp2httpd=y
+CONFIG_PACKAGE_luci-app-gecoosac=y

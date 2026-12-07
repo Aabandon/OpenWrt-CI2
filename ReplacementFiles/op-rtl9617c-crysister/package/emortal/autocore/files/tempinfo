@@ -1,0 +1,98 @@
+#!/bin/sh
+
+. /etc/openwrt_release
+
+IEEE_PATH="/sys/class/ieee80211"
+THERMAL_PATH="/sys/class/thermal"
+# RTL9617C：PON 光模块温度 sysfs（DDMI A2h 0x60/0x61）
+PON_TRANSCEIVER="/sys/bus/platform/devices/4f5500000.pon/transceiver"
+
+case "$DISTRIB_TARGET" in
+ipq40xx/*|ipq806x/*)
+	wifi_temp="$(awk '{printf("%.1f°C ", $0 / 1000)}' "$IEEE_PATH"/phy*/device/hwmon/hwmon*/temp1_input 2>"/dev/null" | awk '$1=$1')"
+	;;
+mediatek/mt7622)
+	wifi_temp="$(awk '{printf("%.1f°C ", $0 / 1000)}' "$IEEE_PATH"/wl*/hwmon*/temp1_input 2>"/dev/null" | awk '$1=$1')"
+	;;
+rtl9617c/*)
+	# RTL9617C：WiFi 是 Realtek rtw89（8852ce 5G + 8192xbe 2.4G），驱动无 hwmon。
+	# 平台补丁给 rtw89 导出只读 sysfs 节点 wifi_temperature（复用 get_thermal 的 RR_TM 传感器）。
+	# 导出的是 thermal meter 原始码，不是摄氏度（get_thermal 已含工厂 EEPROM 的 thermal trim 补偿）。
+	#   内核 thermal_th={0x32,0x35}={50,53} 对应 quirk THERMAL_PROT_110C/120C，
+	#   即 raw 50≈110°C、raw 53≈120°C（高温锚点，芯片保护阈值）。
+	#   线性换算 T°C = (raw*10 - 170)/3 （raw 29→40°C, 30→43°C, 50→110°C, 53→120°C）。
+	#   两个锚点都在高温区，低温段属线性外推，为近似值。
+	# phy0=radio0=2.4G，phy1=radio1=5G（真机 UCI band 确认）。
+	# 关闭无线后驱动返回 raw=255，范围过滤会跳过 → 只显示仍在工作的频段；全关显示"关闭"。
+	for _phy in "$IEEE_PATH"/phy*; do
+		[ -d "$_phy" ] || continue
+		case "$_phy" in
+			*/phy0) _band="2.4G" ;;
+			*/phy1) _band="5G" ;;
+			*) continue ;;
+		esac
+		_f="$_phy/device/wifi_temperature"
+		[ -r "$_f" ] || continue
+		_raw="$(cat "$_f" 2>"/dev/null")"
+		case "$_raw" in
+			''|*[!0-9-]*) continue ;;
+		esac
+		_t="$(awk -v r="$_raw" -v b="$_band" 'BEGIN { if (r >= 15 && r <= 60) printf("%s:%.1f°C", b, (r * 10 - 170) / 3) }')"
+		[ -z "$_t" ] || wifi_temp="${wifi_temp:+${wifi_temp} | }$_t"
+	done
+	# 全部无效：若 radio 全禁用则显示"关闭"，否则回退标准 hwmon 路径（兼容将来换驱动）
+	if [ -z "$wifi_temp" ]; then
+		_all_off=1
+		for _radio in radio0 radio1; do
+			[ "$(uci -q get wireless.$_radio.disabled 2>"/dev/null")" = "1" ] || _all_off=0
+		done
+		if [ "$_all_off" = "1" ]; then
+			wifi_temp="关闭"
+		else
+			wifi_temp="$(awk '{printf("%.1f°C ", $0 / 1000)}' "$IEEE_PATH"/phy*/hwmon*/temp1_input 2>"/dev/null" | awk '$1=$1')"
+			_wifi_alt="$(awk '{printf("%.1f°C ", $0 / 1000)}' "$IEEE_PATH"/phy*/device/hwmon/hwmon*/temp1_input 2>"/dev/null" | awk '$1=$1')"
+			[ -z "$_wifi_alt" ] || wifi_temp="${wifi_temp:+$wifi_temp }$_wifi_alt"
+		fi
+	fi
+	;;
+*)
+	wifi_temp="$(awk '{printf("%.1f°C ", $0 / 1000)}' "$IEEE_PATH"/phy*/hwmon*/temp1_input 2>"/dev/null" | awk '$1=$1')"
+	;;
+esac
+
+case "$DISTRIB_TARGET" in
+ipq40xx/*)
+	if [ -e "$IEEE_PATH/phy0/hwmon0/temp1_input" ]; then
+		mt76_temp="$(awk -F ': ' '{print $2}' "$IEEE_PATH/phy0/hwmon0/temp1_input" 2>"/dev/null")°C"
+	fi
+	[ -z "$mt76_temp" ] || wifi_temp="${wifi_temp:+$wifi_temp }$mt76_temp"
+	;;
+rtl9617c/*)
+	# CPU：优先遍历 thermal_zone* 找 cpu-thermal，回落 thermal_zone0
+	for _tz in "$THERMAL_PATH"/thermal_zone*; do
+		[ -r "$_tz/type" ] || continue
+		[ "$(cat "$_tz/type" 2>/dev/null)" = "cpu-thermal" ] || continue
+		cpu_temp="$(awk '{printf("%.1f°C", $0 / 1000)}' "$_tz/temp" 2>/dev/null)"
+		break
+	done
+	[ -n "$cpu_temp" ] || cpu_temp="$(awk '{printf("%.1f°C", $0 / 1000)}' "$THERMAL_PATH/thermal_zone0/temp" 2>/dev/null)"
+	# PON(光模块)：temperature_raw 是 s16 补码，摄氏度 = raw / 256
+	if [ -r "$PON_TRANSCEIVER" ]; then
+		_raw="$(awk '{for (i = 1; i <= NF; i++) if ($i ~ /^temperature_raw=/) {sub(/^temperature_raw=/, "", $i); print $i; exit}}' "$PON_TRANSCEIVER" 2>/dev/null)"
+		case "$_raw" in
+			''|*[!0-9-]*) ;;
+			*) pon_temp="$(awk -v r="$_raw" 'BEGIN { if (r >= 32768) r -= 65536; printf("%.1f°C", r / 256) }')" ;;
+		esac
+	fi
+	;;
+*)
+	cpu_temp="$(awk '{printf("%.1f°C", $0 / 1000)}' "$THERMAL_PATH/thermal_zone0/temp" 2>/dev/null)"
+	;;
+esac
+
+# 输出顺序：CPU, PON, WiFi
+out=""
+[ -n "$cpu_temp" ] && out="CPU: $cpu_temp"
+[ -n "$pon_temp" ] && out="${out:+$out, }PON: $pon_temp"
+[ -n "$wifi_temp" ] && out="${out:+$out, }WiFi: $wifi_temp"
+echo -n "${out:-No temperature info}"
