@@ -1,0 +1,279 @@
+#!/bin/sh
+# ============================================================================
+# EN7581/AN7581 组播硬件加速 - 真机自动验证脚本
+#
+# 用法（刷机后上传到光猫执行）：
+#   scp mcast-verify.sh root@192.168.1.1:/tmp/
+#   ssh root@192.168.1.1 'sh /tmp/mcast-verify.sh'
+#
+# 自动验证三项硬件语义：
+#   1. PORT_AG 是端口掩码还是组索引
+#   2. AN7581 native L2B 的 ib2 偏移
+#   3. PPE 对 L3 组播的 TTL 处理
+#
+# 输出报告：/tmp/mcast-verify-report.txt（屏幕也会显示）
+# 脚本只读硬件状态 + 写自己的测试表项，不改系统配置、不影响单播/上网。
+# ============================================================================
+
+REPORT=/tmp/mcast-verify-report.txt
+GRP="239.1.1.1"
+MAC="01:00:5e:01:01:01"
+OUT_IF=""   # 组播流出的 LAN 口，脚本会尝试自动探测
+
+: > "$REPORT"
+log() {
+    echo "$*" | tee -a "$REPORT"
+}
+sec() {
+    log ""
+    log "============================================================"
+    log "$*"
+    log "============================================================"
+}
+
+log "EN7581 组播硬件加速验证报告"
+log "时间: $(date)"
+log "内核: $(uname -r)"
+
+# ---------- 环境检查 ----------
+sec "0. 环境检查"
+
+if [ -d /sys/kernel/debug/ppe ]; then
+    log "[OK] debugfs ppe 节点存在"
+else
+    mount -t debugfs none /sys/kernel/debug 2>/dev/null
+    if [ -d /sys/kernel/debug/ppe ]; then
+        log "[OK] 已挂载 debugfs，ppe 节点存在"
+    else
+        log "[FAIL] /sys/kernel/debug/ppe 不存在 - CONFIG_DEBUG_FS 未开或驱动未加载"
+        log "       跳过所有 FOE 表项验证"
+    fi
+fi
+
+if [ -f /sys/kernel/debug/ppe/entries ]; then
+    log "[OK] ppe/entries 可读"
+else
+    log "[WARN] ppe/entries 不存在，验证 1/2 无法进行"
+fi
+
+if command -v tcpdump >/dev/null 2>&1; then
+    log "[OK] tcpdump 可用"
+else
+    log "[WARN] tcpdump 不可用，验证 3 只能看 debugfs"
+fi
+
+if [ -x /usr/sbin/ecnt_igmp_cmd ] || [ -x /usr/bin/ecnt_igmp_cmd ]; then
+    ECNT=$(command -v ecnt_igmp_cmd)
+    log "[OK] ecnt_igmp_cmd 可用: $ECNT"
+else
+    log "[WARN] ecnt_igmp_cmd 不可用 - 验证 1/2 需要手动写表项"
+    ECNT=""
+fi
+
+if [ -f /proc/net/ip_mr_cache ]; then
+    log "[OK] /proc/net/ip_mr_cache 存在 (L3 MFC 可用)"
+else
+    log "[WARN] /proc/net/ip_mr_cache 不存在 - CONFIG_IP_MROUTE 未开"
+fi
+
+# 探测组播出口（br-lan 或第一个 lan 口）
+for ifc in br-lan lan1 eth0; do
+    if [ -d "/sys/class/net/$ifc" ]; then
+        OUT_IF="$ifc"
+        break
+    fi
+done
+log "组播出口接口: ${OUT_IF:-未探测到}"
+
+# ---------- 工具函数：解析 ib2 ----------
+# 从 ppe/entries 里找含指定 MAC 的行，提取 ib2
+find_foe_by_mac() {
+    local mac="$1" line
+    [ -f /sys/kernel/debug/ppe/entries ] || return 1
+    line=$(grep -i "$mac" /sys/kernel/debug/ppe/entries 2>/dev/null | head -1)
+    [ -n "$line" ] || return 1
+    echo "$line"
+    return 0
+}
+
+# 提取 ib2=xxxxxxxx 的值（十六进制字符串）
+extract_ib2() {
+    local line="$1"
+    echo "$line" | sed -n 's/.*ib2=\([0-9a-fA-F]*\).*/\1/p'
+}
+
+# ---------- 验证 1 + 2：PORT_AG 与 L2B 偏移 ----------
+sec "验证 1 & 2: PORT_AG 语义 + L2B 偏移"
+
+if [ -n "$ECNT" ]; then
+    # 写一条 port_mask=0x1f 的 L2 组播表项
+    log "写入测试表项: grp=$GRP mac=$MAC port_mask=0x1f filter_mode=5"
+    $ECNT set_entry_add ipv4 "$GRP" "$MAC" 0x1f 0 5 0x8100 0x64 0x8100 0x65 2>&1 | tee -a "$REPORT"
+    sleep 1
+
+    line=$(find_foe_by_mac "$MAC")
+    if [ -n "$line" ]; then
+        log "找到 FOE 表项:"
+        log "  $line"
+        ib2hex=$(extract_ib2 "$line")
+        log "  ib2 = 0x$ib2hex"
+
+        if [ -n "$ib2hex" ]; then
+            # busybox ash 支持 $((0x...))
+            ib2dec=$((0x$ib2hex))
+            port_ag=$(( (ib2dec >> 13) & 0x7ff ))
+            mc=$(( (ib2dec >> 11) & 1 ))
+            log "  解析: MULTICAST=$mc  PORT_AG=0x$(printf '%03x' $port_ag) ($port_ag)"
+
+            if [ "$mc" -eq 1 ] && [ "$port_ag" -eq 31 ]; then
+                log "[PASS] ib2 用软件 bridge 模板解码正确 (offset 16)"
+                log "        PORT_AG=0x1f 跟随写入值 -> 端口掩码假设成立"
+            elif [ "$mc" -eq 1 ] && [ "$port_ag" -ne 31 ]; then
+                log "[WARN] MULTICAST=1 但 PORT_AG=0x$(printf '%03x' $port_ag) != 0x01f"
+                log "        可能: (a) PORT_AG 是组索引 或 (b) native L2B 布局(offset44)"
+            else
+                log "[FAIL] ib2 解码异常: MULTICAST=$mc PORT_AG=$port_ag"
+                log "        极可能硬件按 native L2B(offset44) 解码 - 需改 helper 用 struct airoha_foe_l2b"
+            fi
+
+            # 再写 0x1 和 0x2 看 PORT_AG 是否线性跟随
+            for pm in 0x1 0x2; do
+                $ECNT set_entry_add ipv4 "$GRP" "$MAC" "$pm" 0 5 0 0 0 0 >/dev/null 2>&1
+                sleep 1
+                line2=$(find_foe_by_mac "$MAC")
+                ib2b=$(extract_ib2 "$line2")
+                [ -n "$ib2b" ] || continue
+                ib2d2=$((0x$ib2b))
+                pa2=$(( (ib2d2 >> 13) & 0x7ff ))
+                log "  写入 port_mask=$pm -> PORT_AG=0x$(printf '%03x' $pa2)"
+            done
+            log "判据: 若 PORT_AG 随写入值线性变化(0x1->1, 0x2->2, 0x1f->31) = 端口掩码"
+        else
+            log "[FAIL] 无法从表项提取 ib2"
+        fi
+    else
+        log "[FAIL] 未在 ppe/entries 找到组播 MAC $MAC"
+        log "        可能: 表项没写进去 / 被 hash 槽位保护拒绝(-EBUSY) / debugfs 解码异常"
+    fi
+else
+    log "[SKIP] 无 ecnt_igmp_cmd，跳过自动写表"
+    log "        请手动写表后 grep '$MAC' /sys/kernel/debug/ppe/entries 并把输出贴回"
+fi
+
+# ---------- 验证 3：L3 TTL ----------
+sec "验证 3: L3 组播 TTL 递减"
+
+if [ -f /proc/net/ip_mr_cache ]; then
+    log "当前 MFC 表 (ip_mr_cache):"
+    head -20 /proc/net/ip_mr_cache 2>/dev/null | tee -a "$REPORT"
+    log ""
+    log "PPE 表中 IPv4 3T 组播表项:"
+    if [ -f /sys/kernel/debug/ppe/entries ]; then
+        grep 'IPv4 3T' /sys/kernel/debug/ppe/entries 2>/dev/null | grep "$GRP" | head -5 | tee -a "$REPORT"
+    fi
+fi
+
+if command -v tcpdump >/dev/null 2>&1 && [ -n "$OUT_IF" ]; then
+    log ""
+    log ">>> 需要组播流量才能验证 TTL <<<"
+    log "场景: 下挂设备（电视/手机/电脑）通过光猫看组播，无需机顶盒。"
+    log "请让任意一台下挂设备播放组播（IPTV App / 组播播放器），"
+    log "它会自动发 IGMP JOIN，光猫 omcproxy 建立 MFC 后组播流才会下来。"
+    log "脚本将抓包 12 秒并对比 TTL..."
+    log ""
+
+    # 先记录下挂设备是否已发 IGMP JOIN（MFC 有条目 = 已有设备在看）
+    if [ -f /proc/net/ip_mr_cache ]; then
+        MFC_LINES=$(grep -v 'Destination' /proc/net/ip_mr_cache 2>/dev/null | grep -c . )
+        log "MFC 表项数: $MFC_LINES ($( [ "$MFC_LINES" -gt 0 ] && echo '已有下挂设备在请求组播' || echo '暂无下挂设备请求组播'))"
+    fi
+
+    # 探测上游接口（PON）用于双端对比 TTL
+    UP_IF=""
+    for ifc in pon0 eth1 wan eth0; do
+        if [ -d "/sys/class/net/$ifc" ] && [ "$ifc" != "$OUT_IF" ]; then
+            UP_IF="$ifc"
+            break
+        fi
+    done
+    log "上游接口(推测): ${UP_IF:-未探测到}"
+    log ""
+
+    # 同时在下游和上游抓包（若上游存在），用于对比 TTL 递减
+    tcpdump -i "$OUT_IF" -nn -vv udp and multicast -c 5 -w /tmp/mcast_verify.pcap >/dev/null 2>&1 &
+    TPID=$!
+    if [ -n "$UP_IF" ]; then
+        tcpdump -i "$UP_IF" -nn -vv udp and multicast -c 5 -w /tmp/mcast_verify_up.pcap >/dev/null 2>&1 &
+        UPID=$!
+    fi
+    sleep 12
+    kill $TPID 2>/dev/null
+    wait $TPID 2>/dev/null
+    [ -n "$UP_IF" ] && { kill $UPID 2>/dev/null; wait $UPID 2>/dev/null; }
+
+    if [ -s /tmp/mcast_verify.pcap ]; then
+        log "下游抓包完成: /tmp/mcast_verify.pcap ($(stat -c%s /tmp/mcast_verify.pcap 2>/dev/null || echo '?') 字节)"
+        log "下游 TTL 分布:"
+        tcpdump -nn -vv -r /tmp/mcast_verify.pcap 2>/dev/null | grep -o 'ttl [0-9]*' | sort | uniq -c | tee -a "$REPORT"
+        log ""
+
+        if [ -n "$UP_IF" ] && [ -s /tmp/mcast_verify_up.pcap ]; then
+            log "上游抓包完成: /tmp/mcast_verify_up.pcap ($UP_IF)"
+            log "上游 TTL 分布:"
+            tcpdump -nn -vv -r /tmp/mcast_verify_up.pcap 2>/dev/null | grep -o 'ttl [0-9]*' | sort | uniq -c | tee -a "$REPORT"
+            log ""
+            DOWN_TTL=$(tcpdump -nn -vv -r /tmp/mcast_verify.pcap 2>/dev/null | grep -o 'ttl [0-9]*' | head -1 | awk '{print $2}')
+            UP_TTL=$(tcpdump -nn -vv -r /tmp/mcast_verify_up.pcap 2>/dev/null | grep -o 'ttl [0-9]*' | head -1 | awk '{print $2}')
+            if [ -n "$DOWN_TTL" ] && [ -n "$UP_TTL" ]; then
+                log "对比: 上游 TTL=$UP_TTL, 下游 TTL=$DOWN_TTL (差值应为 1)"
+                DIFF=$((UP_TTL - DOWN_TTL))
+                if [ "$DIFF" -eq 1 ]; then
+                    log "[PASS] TTL 正确递减 1 - PPE 做了 L3 组播转发"
+                elif [ "$DIFF" -eq 0 ]; then
+                    log "[FAIL] TTL 未递减 - PPE 可能没做 L3 转发(或走的是 L2 桥路径)"
+                else
+                    log "[WARN] TTL 差值 $DIFF 异常 - 可能经过多个路由跳数，需人工核对"
+                fi
+            fi
+        else
+            log "[WARN] 未抓到上游包，无法对比 TTL 递减；仅看下游 TTL"
+        fi
+
+        log ""
+        log "校验和错误:"
+        if tcpdump -nn -vv -r /tmp/mcast_verify.pcap 2>/dev/null | grep -i 'bad.*cksum' >/dev/null; then
+            log "[FAIL] 发现坏校验和 - PPE 可能未重算 L3 头"
+        else
+            log "[OK] 无坏校验和"
+        fi
+    else
+        log "[WARN] 未抓到组播包"
+        log "        排查: (1) 下挂设备是否真的在播放组播 (2) IGMP snooping/MFC 是否建立"
+        log "              (3) 出口接口 $OUT_IF 是否正确 (4) 光猫 WAN 是否获取到 IP"
+        log "        重跑: 让设备播放组播后，再执行一次 mcast-verify"
+    fi
+else
+    log "[SKIP] 无 tcpdump 或未探测到出口接口"
+fi
+
+# ---------- 系统状态 ----------
+sec "补充: 系统状态"
+
+log "dmesg 中的组播/PPE 相关日志:"
+dmesg 2>/dev/null | grep -iE 'mcast|igmp|ppe|airoha' | tail -20 | tee -a "$REPORT"
+
+log ""
+log "已加载模块:"
+lsmod 2>/dev/null | grep -iE 'airoha|mcast|igmp' | tee -a "$REPORT"
+
+# ---------- 清理 ----------
+# 删除测试表项，避免残留
+if [ -n "$ECNT" ]; then
+    $ECNT set_entry_del ipv4 "$GRP" "$MAC" 0x1f 0 5 0 0 0 0 >/dev/null 2>&1
+    log ""
+    log "已清理测试表项"
+fi
+
+sec "报告完成"
+log "完整报告: $REPORT"
+log "请把此报告贴回，我会根据结果给出补丁修正（如需）"

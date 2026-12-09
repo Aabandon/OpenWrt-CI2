@@ -1,0 +1,140 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: luci-app-iptv\n"
+"PO-Revision-Date: 2026-12-07 22:50+0800\n"
+"Last-Translator: OpenWrt LuCI community\n"
+"Language: zh_Hans\n"
+"Language-Team: Chinese (Simplified)\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "Configure operator service and multicast VLANs. The default topology keeps every physical LAN port in br-lan."
+msgstr "配置运营商业务 VLAN 与组播 VLAN。默认拓扑不会改动 br-lan 中的任何物理 LAN 口。"
+
+msgid "Access topology"
+msgstr "接入拓扑"
+
+msgid "Select how IPTV reaches the set-top box or LAN clients."
+msgstr "选择 IPTV 送达机顶盒或 LAN 客户端的方式。"
+
+msgid "Upstream only (keeps all LAN ports in br-lan)"
+msgstr "纯上游接入（所有 LAN 口保留在 br-lan）"
+
+msgid "Routed set-top box port"
+msgstr "路由模式机顶盒端口"
+
+msgid "Layer 2 transparent bridge"
+msgstr "二层透明桥接"
+
+msgid "Optional. Required only for routed or transparent bridge topology. The selected port is moved out of br-lan."
+msgstr "可选。仅在路由或二层桥接拓扑下必填；所选端口会被移出 br-lan。"
+
+msgid "Do not bind a LAN port"
+msgstr "不绑定 LAN 口"
+
+msgid "Bind one LAN port to the operator IPTV VLAN. Applying the configuration removes the selected port from br-lan."
+msgstr "将一个 LAN 口绑定到运营商 IPTV VLAN。应用配置时会把所选端口移出 br-lan。"
+
+msgid "Carries DHCP, authentication, video on demand and, when no separate multicast VLAN is set, multicast traffic."
+msgstr "承载 DHCP、鉴权和点播；未设置独立组播 VLAN 时也承载组播流量。"
+
+msgid "Enable"
+msgstr "启用"
+
+msgid "Grant access to IPTV bridge configuration"
+msgstr "允许访问 IPTV 网桥配置"
+
+msgid "IPTV LAN port"
+msgstr "IPTV LAN 口"
+
+msgid "Leave the multicast VLAN empty when both services use the same VLAN."
+msgstr "两种业务共用同一 VLAN 时，请将组播 VLAN 留空。"
+
+msgid "Multicast VLAN"
+msgstr "组播 VLAN"
+
+msgid "Network device carrying the operator VLANs, normally pon0."
+msgstr "承载运营商 VLAN 的网络设备，通常为 pon0。"
+
+msgid "Optional. In separate multicast VLAN mode, IPv4 multicast flows downstream and IGMP is allowed upstream."
+msgstr "可选。使用独立组播 VLAN 时，IPv4 组播向机顶盒下行，并允许 IGMP 上行。"
+
+msgid "Service VLAN"
+msgstr "业务 VLAN"
+
+msgid "The selected port is dedicated to the set-top box."
+msgstr "所选端口将专用于机顶盒。"
+
+msgid "Uplink device"
+msgstr "上联设备"
+
+msgid "Use a Linux network device name containing at most 15 characters."
+msgstr "请输入不超过 15 个字符的 Linux 网络设备名称。"
+
+msgid "IGMP upstream VLAN"
+msgstr "IGMP 上行 VLAN"
+
+msgid "Optional. Leave empty to use the multicast VLAN, or the service VLAN when no separate multicast VLAN is configured."
+msgstr "可选。留空时使用组播 VLAN；未设置独立组播 VLAN 时使用业务 VLAN。"
+
+msgid "Same as multicast traffic"
+msgstr "与组播流量相同"
+
+msgid "IGMP query interval (seconds)"
+msgstr "IGMP 查询间隔（秒）"
+
+msgid "Downstream general query interval. The stock 125s with robustness 2 gives a ~260s membership lifetime, which can freeze IPTV after ~260s. 60s keeps membership alive."
+msgstr "下游普遍查询间隔。原厂默认 125 秒配合健壮系数 2 会产生约 260 秒的成员有效期，导致 IPTV 看约 260 秒后卡住；设为 60 秒可保持成员有效。"
+
+msgid "IGMP robustness"
+msgstr "IGMP 健壮性系数"
+
+msgid "Robustness variable. Membership lifetime is roughly query_interval * robustness."
+msgstr "健壮性系数。成员有效期约为查询间隔 × 健壮系数。"
+
+msgid "Fast leave"
+msgstr "快速离开"
+
+msgid "Drop a group immediately on leave instead of waiting for the membership timeout."
+msgstr "离开时立即退出组播组，不等待成员超时。"
+
+msgid "Allowed multicast source networks"
+msgstr "允许的组播源网段"
+
+msgid "Only relay multicast from these source networks (CIDR, e.g. 100.64.0.0/10). This is the omcproxy equivalent of igmpproxy altnet. If empty, all sources are accepted."
+msgstr "只转发来自这些源网段的组播（CIDR 格式，如 100.64.0.0/10），等价于 igmpproxy 的 altnet。留空则接受所有源。"
+
+msgid "Upstream IGMP version"
+msgstr "上游 IGMP 版本"
+
+msgid "Force the IGMP version on the upstream interface. 0 = kernel default (v3). Use v2 if the operator requires it."
+msgstr "在上游接口强制 IGMP 版本。0 = 内核默认（v3）；运营商要求时选 v2。"
+
+msgid "Auto (default)"
+msgstr "自动（默认）"
+
+msgid "IPTV DHCP client"
+msgstr "IPTV DHCP 客户端"
+
+msgid "Obtain an IPTV-internal address on the service VLAN. Some operators require this (with the STB MAC) before delivering multicast or allowing RTSP unicast access."
+msgstr "在业务 VLAN 上获取 IPTV 内网地址。部分运营商要求用机顶盒 MAC 完成此 DHCP，才会下发组播或允许 RTSP 单播访问。"
+
+msgid "STB MAC for DHCP"
+msgstr "DHCP 用机顶盒 MAC"
+
+msgid "Clone this MAC (the set-top box MAC) onto the service VLAN sub-interface and use it as DHCP client ID."
+msgstr "将此 MAC（机顶盒 MAC）克隆到业务 VLAN 子接口，并用作 DHCP 客户端标识。"
+
+msgid "Install default route from IPTV DHCP"
+msgstr "安装 IPTV DHCP 下发的默认路由"
+
+msgid "Off by default to keep IPTV routes isolated from the main WAN. Enable only if the gateway must route IPTV traffic."
+msgstr "默认关闭，使 IPTV 路由与主 WAN 隔离。仅在网关需要路由 IPTV 流量时开启。"
+
+msgid "Use DNS from IPTV DHCP"
+msgstr "使用 IPTV DHCP 下发的 DNS"
+
+msgid "Off by default to avoid overriding the main WAN DNS."
+msgstr "默认关闭，避免覆盖主 WAN 的 DNS。"

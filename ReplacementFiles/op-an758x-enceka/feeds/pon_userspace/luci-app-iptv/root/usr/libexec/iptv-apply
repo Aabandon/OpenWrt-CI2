@@ -1,0 +1,522 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+
+. /lib/functions.sh
+
+ACTION="${1:-reload}"
+NFT_FILE="/etc/iptv.nft"
+
+fail() {
+	logger -t iptv "$*"
+	echo "iptv: $*" >&2
+	exit 1
+}
+
+validate_ifname() {
+	local name="$1"
+
+	[ -n "$name" ] || return 1
+	[ "${#name}" -le 15 ] || return 1
+
+	case "$name" in
+		*[!A-Za-z0-9_.:-]*) return 1 ;;
+	esac
+
+	return 0
+}
+
+validate_vlan() {
+	local vid="$1"
+
+	case "$vid" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+
+	[ "$vid" -ge 1 ] && [ "$vid" -le 4094 ]
+}
+
+load_iptv_config() {
+	config_load iptv
+	config_get_bool ENABLED config enabled 0
+	config_get MODE config mode wan_only
+	config_get LAN_PORT config lan_port
+	config_get UPLINK config uplink pon0
+	config_get SERVICE_VLAN config service_vlan
+	config_get MULTICAST_VLAN config multicast_vlan
+	config_get IGMP_VLAN config igmp_vlan
+	# omcproxy IGMP timers: default query_interval=125 with robustness=2
+	# yields ~260s membership lifetime, which makes IPTV freeze after ~260s.
+	config_get QUERY_INTERVAL config query_interval 60
+	config_get ROBUSTNESS config robustness 2
+	config_get FAST_LEAVE config fast_leave 1
+	config_get ALTNETS config altnet
+	config_get_bool DHCP_CLIENT config dhcp_client 0
+	config_get DHCP_MAC config dhcp_mac
+	config_get_bool DHCP_DEFAULT_ROUTE config dhcp_default_route 0
+	config_get_bool DHCP_USE_DNS config dhcp_use_dns 0
+	config_get IGMP_VERSION config igmp_version 0
+}
+
+find_br_lan() {
+	local section="$1"
+	local name
+
+	config_get name "$section" name
+	[ "$name" = "br-lan" ] && BR_LAN_SECTION="$section"
+}
+
+find_old_iptv_port() {
+	local port
+	local ports
+
+	config_get ports luci_iptv_bridge ports
+	for port in $ports; do
+		case "$port" in
+			ct-iptv-svc|ct-iptv-mc|ct-iptv-igmp) ;;
+			*) OLD_LAN_PORT="$port" ;;
+		esac
+	done
+}
+
+detach_from_device() {
+	local section="$1"
+	local ports port
+
+	config_get ports "$section" ports
+	for port in $ports; do
+		[ "$port" = "$LAN_PORT" ] && uci -q del_list "network.$section.ports=$port"
+	done
+}
+
+detach_from_interface() {
+	local section="$1"
+	local device ifnames ifname
+
+	[ "$section" = "luci_iptv" ] && return
+
+	config_get device "$section" device
+	config_get ifnames "$section" ifname
+	[ "$device" = "$LAN_PORT" ] && uci -q delete "network.$section.device"
+
+	for ifname in $ifnames; do
+		[ "$ifname" = "$LAN_PORT" ] || continue
+		uci -q del_list "network.$section.ifname=$ifname" || uci -q delete "network.$section.ifname"
+	done
+}
+
+detach_from_bridge_vlan() {
+	local section="$1"
+	local ports token base
+
+	config_get ports "$section" ports
+	for token in $ports; do
+		base="${token%%:*}"
+		[ "$base" = "$LAN_PORT" ] && uci -q del_list "network.$section.ports=$token"
+	done
+}
+
+validate_config() {
+	[ "$ENABLED" -eq 1 ] || return 0
+
+	case "$MODE" in
+		wan_only|route|bridge) ;;
+		*) fail "Unknown IPTV access topology: $MODE" ;;
+	esac
+
+	validate_ifname "$UPLINK" || fail "Invalid uplink device name"
+	validate_vlan "$SERVICE_VLAN" || fail "Service VLAN must be between 1 and 4094"
+
+	if [ -n "$MULTICAST_VLAN" ]; then
+		validate_vlan "$MULTICAST_VLAN" || fail "Multicast VLAN must be between 1 and 4094"
+		[ "$MULTICAST_VLAN" != "$SERVICE_VLAN" ] || fail "Leave the multicast VLAN empty when it matches the service VLAN"
+	fi
+	[ -z "$IGMP_VLAN" ] || validate_vlan "$IGMP_VLAN" || fail "IGMP upstream VLAN must be between 1 and 4094"
+
+	case "$QUERY_INTERVAL" in
+		''|*[!0-9]*) fail "IGMP query interval must be a number between 10 and 600" ;;
+	esac
+	[ "$QUERY_INTERVAL" -ge 10 ] && [ "$QUERY_INTERVAL" -le 600 ] || \
+		fail "IGMP query interval must be between 10 and 600"
+	case "$ROBUSTNESS" in
+		''|*[!0-9]*) fail "IGMP robustness must be a number between 1 and 7" ;;
+	esac
+	[ "$ROBUSTNESS" -ge 1 ] && [ "$ROBUSTNESS" -le 7 ] || \
+		fail "IGMP robustness must be between 1 and 7"
+	case "$FAST_LEAVE" in
+		0|1) ;;
+		*) fail "IGMP fast leave must be 0 or 1" ;;
+	esac
+
+	# altnet entries must be IPv4/IPv6 CIDR (addr/prefix)
+	for n in $ALTNETS; do
+		case "$n" in
+			*/*) ;;
+			*) fail "Allowed source network must be CIDR (e.g. 100.64.0.0/10): $n" ;;
+		esac
+	done
+
+	if [ "$DHCP_CLIENT" -eq 1 ] && [ -n "$DHCP_MAC" ]; then
+		case "$DHCP_MAC" in
+			??:??:??:??:??:??) ;;
+			*) fail "IPTV DHCP MAC must be in AA:BB:CC:DD:EE:FF format: $DHCP_MAC" ;;
+		esac
+	fi
+	case "$IGMP_VERSION" in
+		0|2|3) ;;
+		*) fail "IGMP version must be 0 (auto), 2 or 3" ;;
+	esac
+
+	[ -e "/sys/class/net/$UPLINK" ] || fail "Uplink device $UPLINK was not found"
+
+	if [ "$MODE" != "wan_only" ]; then
+		validate_ifname "$LAN_PORT" || fail "LAN port is required for the routed or bridge topology"
+		[ "$LAN_PORT" != "$UPLINK" ] || fail "The LAN port and uplink must be different devices"
+		[ -e "/sys/class/net/$LAN_PORT" ] || fail "LAN port $LAN_PORT was not found"
+	fi
+}
+
+resolve_igmp_port() {
+	IGMP_PORT='ct-iptv-svc'
+	[ -n "$MULTICAST_VLAN" ] && IGMP_PORT='ct-iptv-mc'
+
+	[ -n "$IGMP_VLAN" ] || return
+	if [ "$IGMP_VLAN" = "$SERVICE_VLAN" ]; then
+		IGMP_PORT='ct-iptv-svc'
+	elif [ -n "$MULTICAST_VLAN" ] && [ "$IGMP_VLAN" = "$MULTICAST_VLAN" ]; then
+		IGMP_PORT='ct-iptv-mc'
+	else
+		IGMP_PORT='ct-iptv-igmp'
+	fi
+}
+
+write_nft_rules() {
+	local tmp
+
+	tmp="$(mktemp /etc/iptv.nft.XXXXXX)" || fail "Cannot create nftables staging file"
+
+	if [ "$ENABLED" -ne 1 ]; then
+		cat >"$tmp" <<'EOF'
+# IPTV bridge inactive.
+EOF
+	elif [ "$MODE" = "wan_only" ]; then
+		MC_IFACE='ct-iptv-svc'
+		[ -n "$MULTICAST_VLAN" ] && MC_IFACE='ct-iptv-mc'
+		cat >"$tmp" <<EOF
+table inet iptv
+flush table inet iptv
+
+table inet iptv {
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+
+		# Routed multicast from the operator VLAN to the existing br-lan.
+		iifname "$MC_IFACE" ip daddr 224.0.0.0/4 counter accept
+		iifname "$MC_IFACE" ip6 daddr ff00::/8 counter accept
+
+		# IGMP / MLD reports travel upstream on the selected VLAN.
+		oifname "$IGMP_PORT" ip protocol igmp counter accept
+		oifname "$IGMP_PORT" icmpv6 type { 130, 131, 132, 143 } counter accept
+	}
+}
+EOF
+	else
+		cat >"$tmp" <<EOF
+# Flush the table so repeated firewall reloads use the current rules.
+table bridge iptv
+flush table bridge iptv
+
+table bridge iptv {
+	chain iptv_forward {
+		# The service VLAN carries two-way STB signaling and unicast traffic.
+		iifname "$LAN_PORT" oifname "ct-iptv-svc" counter accept
+		iifname "ct-iptv-svc" oifname "$LAN_PORT" counter accept
+EOF
+		if [ -n "$MULTICAST_VLAN" ]; then
+			cat >>"$tmp" <<EOF
+		# The multicast VLAN carries downstream IPv4 multicast to the STB.
+		iifname "ct-iptv-mc" oifname "$LAN_PORT" \
+			ether type ip ip daddr 224.0.0.0/4 counter accept
+		iifname "ct-iptv-svc" oifname "ct-iptv-mc" \
+			counter drop comment "block-service-to-multicast"
+		iifname "ct-iptv-mc" oifname "ct-iptv-svc" \
+			counter drop comment "block-multicast-to-service"
+EOF
+		fi
+		if [ "$IGMP_PORT" != 'ct-iptv-svc' ]; then
+			cat >>"$tmp" <<EOF
+		# IGMP Join/Leave follows the OLT-selected upstream VLAN and its GEM.
+		iifname "$LAN_PORT" oifname "$IGMP_PORT" \
+			ether type ip ip protocol igmp counter accept comment "allow-stb-igmp"
+		iifname "$LAN_PORT" oifname "$IGMP_PORT" \
+			counter drop comment "block-stb-data-to-igmp-vlan"
+EOF
+		fi
+
+		cat >>"$tmp" <<'EOF'
+		counter drop comment "drop-other-iptv-bridge-traffic"
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+
+		# The bridge hook sees every bridge; this match scopes the service filter.
+		meta ibrname "br-iptv" jump iptv_forward
+	}
+}
+EOF
+	fi
+
+	if ! nft -c -f "$tmp" >/dev/null 2>&1; then
+		rm -f "$tmp"
+		fail "Generated nftables rules failed validation"
+	fi
+
+	chmod 0644 "$tmp"
+	mv -f "$tmp" "$NFT_FILE"
+}
+
+restore_old_lan_port() {
+	[ -n "$OLD_LAN_PORT" ] || return
+	[ -n "$BR_LAN_SECTION" ] || return
+
+	uci -q del_list "network.$BR_LAN_SECTION.ports=$OLD_LAN_PORT"
+	uci -q add_list "network.$BR_LAN_SECTION.ports=$OLD_LAN_PORT"
+}
+
+remove_selected_port_from_br_lan() {
+	[ -n "$BR_LAN_SECTION" ] || return
+	uci -q del_list "network.$BR_LAN_SECTION.ports=$LAN_PORT"
+}
+
+remove_managed_network() {
+	uci -q delete network.luci_iptv
+	uci -q delete network.luci_iptv_mc
+	uci -q delete network.luci_iptv_igmp
+	uci -q delete network.luci_iptv_wan
+	uci -q delete network.luci_iptv_bridge
+	uci -q delete network.luci_iptv_service_vlan
+	uci -q delete network.luci_iptv_multicast_vlan
+	uci -q delete network.luci_iptv_igmp_vlan
+}
+
+write_network_config() {
+	restore_old_lan_port
+	remove_managed_network
+
+	if [ "$ENABLED" -eq 1 ]; then
+		# Only a dedicated set-top box port needs exclusive netifd ownership.
+		# The upstream-only topology leaves every physical port in br-lan.
+		if [ "$MODE" != "wan_only" ]; then
+			config_foreach detach_from_device device
+			config_foreach detach_from_interface interface
+			config_foreach detach_from_bridge_vlan bridge-vlan
+			remove_selected_port_from_br_lan
+		fi
+
+		uci set network.luci_iptv_service_vlan='device'
+		uci set network.luci_iptv_service_vlan.type='8021q'
+		uci set network.luci_iptv_service_vlan.ifname="$UPLINK"
+		uci set network.luci_iptv_service_vlan.vid="$SERVICE_VLAN"
+		uci set network.luci_iptv_service_vlan.name='ct-iptv-svc'
+
+		if [ -n "$MULTICAST_VLAN" ]; then
+			uci set network.luci_iptv_multicast_vlan='device'
+			uci set network.luci_iptv_multicast_vlan.type='8021q'
+			uci set network.luci_iptv_multicast_vlan.ifname="$UPLINK"
+			uci set network.luci_iptv_multicast_vlan.vid="$MULTICAST_VLAN"
+			uci set network.luci_iptv_multicast_vlan.name='ct-iptv-mc'
+		fi
+
+		if [ "$IGMP_PORT" = 'ct-iptv-igmp' ]; then
+			uci set network.luci_iptv_igmp_vlan='device'
+			uci set network.luci_iptv_igmp_vlan.type='8021q'
+			uci set network.luci_iptv_igmp_vlan.ifname="$UPLINK"
+			uci set network.luci_iptv_igmp_vlan.vid="$IGMP_VLAN"
+			uci set network.luci_iptv_igmp_vlan.name='ct-iptv-igmp'
+		fi
+
+		if [ "$MODE" = "wan_only" ]; then
+			# No br-iptv and no LAN port is touched. Expose the multicast
+			# VLAN as an interface so omcproxy can route it to br-lan.
+			MC_DEV='ct-iptv-mc'
+			[ -z "$MULTICAST_VLAN" ] && MC_DEV='ct-iptv-svc'
+			uci set network.luci_iptv_mc='interface'
+			uci set network.luci_iptv_mc.proto='none'
+			uci set network.luci_iptv_mc.device="$MC_DEV"
+			uci set network.luci_iptv_mc.auto='1'
+			uci set network.luci_iptv_mc.delegate='0'
+
+			# When IGMP signalling uses a different VLAN than multicast
+			# data, expose it as an interface for omcproxy igmp_uplink.
+			# If IGMP_PORT == MC_DEV, no separate interface is needed.
+			if [ "$IGMP_PORT" != "$MC_DEV" ]; then
+				uci set network.luci_iptv_igmp='interface'
+				uci set network.luci_iptv_igmp.proto='none'
+				uci set network.luci_iptv_igmp.device="$IGMP_PORT"
+				uci set network.luci_iptv_igmp.auto='1'
+				uci set network.luci_iptv_igmp.delegate='0'
+			fi
+
+			# Optional DHCP client on the service VLAN. Some operators
+			# require the gateway to obtain an IPTV-internal address
+			# (using the STB MAC) before they deliver multicast / allow
+			# access to RTSP unicast sources. Reuse the existing
+			# ct-iptv-svc 8021q device, clone the MAC onto it, and run
+			# the DHCP client there. The multicast VLAN stays a separate
+			# interface (no bridge), so the two VLANs remain L2-isolated.
+			if [ "$DHCP_CLIENT" -eq 1 ]; then
+				uci set network.luci_iptv_service_vlan.rpfilter='0'
+				[ -n "$DHCP_MAC" ] && \
+					uci set network.luci_iptv_service_vlan.macaddr="$DHCP_MAC"
+
+				uci set network.luci_iptv_wan='interface'
+				uci set network.luci_iptv_wan.proto='dhcp'
+				uci set network.luci_iptv_wan.device='ct-iptv-svc'
+				uci set network.luci_iptv_wan.auto='1'
+				uci set network.luci_iptv_wan.delegate='0'
+				# Default route off by default: keep IPTV routes isolated
+				# from the main WAN (avoids polluting internet routing).
+				uci set network.luci_iptv_wan.defaultroute="$DHCP_DEFAULT_ROUTE"
+				uci set network.luci_iptv_wan.peerdns="$DHCP_USE_DNS"
+				[ -n "$DHCP_MAC" ] && \
+					uci set network.luci_iptv_wan.clientid="01$(echo "$DHCP_MAC" | tr 'A-F' 'a-f' | tr -d ':')"
+			fi
+		else
+			uci set network.luci_iptv_bridge='device'
+			uci set network.luci_iptv_bridge.type='bridge'
+			uci set network.luci_iptv_bridge.name='br-iptv'
+			uci set network.luci_iptv_bridge.stp='0'
+			# The service filter controls multicast forwarding for this bridge.
+			uci set network.luci_iptv_bridge.igmp_snooping='0'
+			uci add_list network.luci_iptv_bridge.ports="$LAN_PORT"
+			uci add_list network.luci_iptv_bridge.ports='ct-iptv-svc'
+			[ -n "$MULTICAST_VLAN" ] && uci add_list network.luci_iptv_bridge.ports='ct-iptv-mc'
+			[ "$IGMP_PORT" = 'ct-iptv-igmp' ] && uci add_list network.luci_iptv_bridge.ports='ct-iptv-igmp'
+
+			uci set network.luci_iptv='interface'
+			uci set network.luci_iptv.proto='none'
+			uci set network.luci_iptv.device='br-iptv'
+			uci set network.luci_iptv.auto='1'
+			uci set network.luci_iptv.delegate='0'
+		fi
+	fi
+
+	uci commit network || fail "Cannot save network configuration"
+}
+
+write_firewall_config() {
+	uci set firewall.luci_iptv='include'
+	uci set firewall.luci_iptv.type='nftables'
+	uci set firewall.luci_iptv.position='ruleset-append'
+	uci set firewall.luci_iptv.path="$NFT_FILE"
+	uci set firewall.luci_iptv.enabled="$ENABLED"
+	uci commit firewall || fail "Cannot save firewall configuration"
+}
+
+find_lan_interface() {
+	LAN_INTERFACE=''
+	config_load network
+	config_foreach _find_lan_interface interface
+	[ -n "$LAN_INTERFACE" ] && return 0
+
+	[ -n "$(uci -q get network.lan)" ] && {
+		LAN_INTERFACE='lan'
+		return 0
+	}
+	return 1
+}
+
+_find_lan_interface() {
+	[ -n "$LAN_INTERFACE" ] && return
+	config_get device "$1" device
+	[ "$device" = "br-lan" ] || return
+	LAN_INTERFACE="$1"
+}
+
+write_omcproxy_config() {
+	uci -q delete omcproxy.luci_iptv
+
+	if [ "$ENABLED" -eq 1 ] && [ "$MODE" = "wan_only" ]; then
+		find_lan_interface || fail "Cannot find the LAN interface carrying br-lan"
+
+		uci set omcproxy.luci_iptv='proxy'
+		uci set omcproxy.luci_iptv.scope='global'
+		uci set omcproxy.luci_iptv.uplink='luci_iptv_mc'
+		# IGMP Join/Leave may use a different VLAN than multicast data.
+		# Point omcproxy at the IGMP uplink interface when they differ.
+		local _mc_dev='ct-iptv-mc'
+		[ -z "$MULTICAST_VLAN" ] && _mc_dev='ct-iptv-svc'
+		if [ "$IGMP_PORT" != "$_mc_dev" ]; then
+			uci set omcproxy.luci_iptv.igmp_uplink='luci_iptv_igmp'
+		fi
+		uci add_list omcproxy.luci_iptv.downlink="$LAN_INTERFACE"
+		# 260s freeze fix (mirrors RTL/ZWRT IPTV tuning):
+		# query_interval=60 (was 125) + robustness=2 keeps membership
+		# alive; fast_leave drops stale groups immediately.
+		uci set omcproxy.luci_iptv.query_interval="$QUERY_INTERVAL"
+		uci set omcproxy.luci_iptv.robustness="$ROBUSTNESS"
+		uci set omcproxy.luci_iptv.fast_leave="$FAST_LEAVE"
+		# Alternate source networks (igmpproxy altnet equivalent).
+		# omcproxy only relays multicast from these CIDRs when set.
+		local n
+		for n in $ALTNETS; do
+			uci add_list omcproxy.luci_iptv.altnet="$n"
+		done
+	fi
+
+	uci commit omcproxy || fail "Cannot save omcproxy configuration"
+}
+
+reload_runtime() {
+	[ "$ACTION" = "boot" ] && return 0
+
+	# Force IGMP version on the upstream device when requested (0 = auto).
+	# Some operators require IGMPv2; omcproxy defaults to v3.
+	if [ "$ENABLED" -eq 1 ] && [ "$IGMP_VERSION" != 0 ]; then
+		local _igmp_dev=''
+		config_load network
+		config_get _igmp_dev luci_iptv_mc device 2>/dev/null
+		[ -z "$_igmp_dev" ] && _igmp_dev="$(uci -q get network.luci_iptv_igmp.device)"
+		[ -n "$_igmp_dev" ] && [ -w "/proc/sys/net/ipv4/conf/$_igmp_dev/force_igmp_version" ] && \
+			echo "$IGMP_VERSION" > "/proc/sys/net/ipv4/conf/$_igmp_dev/force_igmp_version" 2>/dev/null
+	fi
+
+	if [ "$ENABLED" -eq 1 ]; then
+		# The bridge must be filtered from its first forwarded frame.
+		/etc/init.d/firewall reload || fail "firewall4 reload failed"
+		ubus call network reload >/dev/null || fail "netifd reload failed"
+	else
+		# The filter remains active throughout bridge teardown.
+		ubus call network reload >/dev/null || fail "netifd reload failed"
+		if nft list table bridge iptv >/dev/null 2>&1; then
+			nft delete table bridge iptv || fail "Cannot delete IPTV filter table"
+		fi
+		if nft list table inet iptv >/dev/null 2>&1; then
+			nft delete table inet iptv || fail "Cannot delete IPTV filter table"
+		fi
+		/etc/init.d/firewall reload || fail "firewall4 reload failed"
+	fi
+
+	if [ -x /etc/init.d/omcproxy ]; then
+		/etc/init.d/omcproxy restart >/dev/null 2>&1 || \
+			logger -t iptv "omcproxy restart failed"
+	fi
+}
+
+load_iptv_config
+config_load network
+BR_LAN_SECTION=""
+OLD_LAN_PORT=""
+config_foreach find_br_lan device
+find_old_iptv_port
+
+validate_config
+resolve_igmp_port
+write_nft_rules
+write_network_config
+write_omcproxy_config
+write_firewall_config
+reload_runtime
+
+logger -t iptv "IPTV bridge configuration applied"
+exit 0

@@ -203,6 +203,27 @@ fetch_openclash_core() {
     echo "[OpenClash] 已预置: $core_dir/$dest ($(du -h "$core_dir/$dest" | cut -f1))"
   done
 
+  # OpenClash 启动时会拿 `clash_meta -v` 与在线 core_version 比对，版本不一致就下载覆盖。
+  # 预置内核是编译时刻的版本，刷机时上游多半已更新，必然被判为"过期" → 每次开插件都重新下载。
+  # 这里去掉自动检查时的"版本不一致"下载条件，仅保留：
+  #   - 内核缺失（CORE_CV 为空）
+  #   - 手动指定 URL
+  #   - 面板"一键更新"（$2 = one_key_update）
+  # 这样预置内核直接生效，同时不影响用户主动更新内核。
+  local core_script="$pkg_dir/root/usr/share/openclash/openclash_core.sh"
+  if [ -f "$core_dir/clash_meta" ]; then
+    if [ -f "$core_script" ]; then
+      if sed -i 's/ || \[ "\$CORE_CV" != "\$CORE_LV" \]//; s/\[ -n "\$DIRECT_CORE_URL" \] || \[ -z "\$CORE_CV" \]/[ -n "$DIRECT_CORE_URL" ] || [ "$2" = "one_key_update" ] || [ -z "$CORE_CV" ]/' "$core_script" && \
+         grep -qF '[ "$2" = "one_key_update" ] || [ -z "$CORE_CV" ]' "$core_script"; then
+        echo "[OpenClash] 已跳过自动版本比对，预置内核将直接生效（面板一键更新仍可用）"
+      else
+        echo "::warning::[OpenClash] 版本比对 patch 未生效（上游脚本可能已变更），预置内核可能被在线版本覆盖"
+      fi
+    else
+      echo "::warning::[OpenClash] 未找到 $core_script，无法跳过在线版本比对"
+    fi
+  fi
+
   echo "[OpenClash] 内核目录:"
   ls -lh "$core_dir" 2>/dev/null || true
 }
