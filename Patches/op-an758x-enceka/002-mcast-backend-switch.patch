@@ -1,0 +1,745 @@
+From: WorkBuddy <workbuddy@local>
+Subject: [PATCH] install switchable multicast offload backend kernel patch
+
+Applies on top of 001-l2l3-multicast-offload.patch (9991).
+Default backend is l2b; l3 and off are selectable at runtime via
+/etc/config/mcast_offload and /etc/init.d/mcast_offload.
+
+Signed-off-by: WorkBuddy <workbuddy@local>
+---
+diff --git a/target/linux/airoha/patches-6.18/9992-net-airoha-mcast-backend.patch b/target/linux/airoha/patches-6.18/9992-net-airoha-mcast-backend.patch
+new file mode 100644
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/9992-net-airoha-mcast-backend.patch
+@@ -0,0 +1,731 @@
++From: WorkBuddy <workbuddy@local>
++Subject: [PATCH] net: airoha: switchable multicast offload backend
++
++Applies on top of 9991-net-airoha-multicast-offload.patch.
++Default backend is l2b; l3 and off are selectable at runtime.
++Adds runtime PSE_PORT / multicast VLAN tunables for FOE ib2.
++
++Signed-off-by: WorkBuddy <workbuddy@local>
++---
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -34,6 +34,28 @@
++ void airoha_igmp_foe_deinit(struct airoha_ppe_dev *dev);
++ int airoha_mcast_l3_bind(struct airoha_ppe_dev *dev);
++ void airoha_mcast_l3_unbind(struct airoha_ppe_dev *dev);
+++
+++/* Runtime tunables for the multicast FOE ib2.  Both live in airoha-eth
+++ * because ib2 is assembled in airoha_ppe.c; airoha_mcast_l3 reads them via
+++ * extern declarations.  The FOE hash key excludes ib2, so changing these at
+++ * runtime cannot desynchronise the remove path (which recomputes from key).
+++ *
+++ *   pse_port   PSE/QDMA egress bank: 1=GDM1(lan2/3/4), 9=GDM4(2.5G lan1).
+++ *   vlan_id    multicast VLAN id to match on ingress (0 = unset).
+++ *              Populated at boot from the IPTV plugin / network config by
+++ *              /etc/init.d/mcast_offload; 0 means "no VLAN matching".
+++ */
+++int airoha_mcast_pse_port = 1;
+++EXPORT_SYMBOL_GPL(airoha_mcast_pse_port);
+++module_param(airoha_mcast_pse_port, int, 0644);
+++MODULE_PARM_DESC(airoha_mcast_pse_port,
+++		 "PSE_PORT for multicast FOE (1=GDM1, 9=GDM4, default 1)");
+++
+++int airoha_mcast_vlan_id;
+++EXPORT_SYMBOL_GPL(airoha_mcast_vlan_id);
+++module_param(airoha_mcast_vlan_id, int, 0644);
+++MODULE_PARM_DESC(airoha_mcast_vlan_id,
+++		 "multicast VLAN id for FOE match (0=unset/auto from UCI)");
++ 
++ static void airoha_intra_evict(struct airoha_ppe *ppe, u32 hash);
++ static void airoha_intra_nf_replace(struct airoha_ppe *ppe,
++@@ -1074,9 +1096,14 @@
++ 				  inner_tci ? 2 : 1);
++ 	hwe->ib1 = ib1;
++ 
++-	/* IB2: multicast + egress port aggregate mask. */
+++	/* IB2: multicast + egress port aggregate mask + PSE egress bank.
+++	 * PSE_PORT selects the QDMA bank emitting the replicated copies; without
+++	 * it the frame has no egress pipeline even if PORT_AG matches. */
++ 	br->ib2 = AIROHA_FOE_IB2_MULTICAST |
++-		  FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, port_mask & 0x7ff);
+++		  FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, port_mask & 0x7ff) |
+++		  FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT,
+++			     airoha_mcast_pse_port & 0xf) |
+++		  AIROHA_FOE_IB2_PSE_QOS | AIROHA_FOE_IB2_FAST_PATH;
++ 
++ 	/* L2 key: group MAC (destination).  Fill BOTH the top-level bridge
++ 	 * fields (used by the hardware lookup on native L2B) and the
++@@ -1242,19 +1269,51 @@
++ 	      AIROHA_FOE_IB1_BIND_STATIC | AIROHA_FOE_IB1_BIND_TTL;
++ 	hwe.ib1 = ib1;
++ 
++-	/* Original tuple: (S,G), protocol wildcard (0xa5a5a5 padding). */
++-	ip4->orig_tuple.src_ip = src_ip;
++-	ip4->orig_tuple.dest_ip = grp_ip;
++-	ip4->orig_tuple.ports = 0xa5a5a500 | 0; /* protocol-agnostic */
++-
++-	/* IB2: multicast replication to port_mask. */
+++	/* Original tuple: (S,G).  PPE stores IPv4 in CPU byte order
+++	 * (foe_entry_set_ipv4_tuple uses be32_to_cpu) and folds l4proto into
+++	 * the hash (0xa5a5a500 | l4proto).  Both must match the hardware. */
+++	ip4->orig_tuple.src_ip = be32_to_cpu(src_ip);
+++	ip4->orig_tuple.dest_ip = be32_to_cpu(grp_ip);
+++	ip4->orig_tuple.ports = 0xa5a5a500 | IPPROTO_UDP;
+++
+++	/* IB2: multicast replication + PSE egress bank. */
++ 	ib2 = AIROHA_FOE_IB2_MULTICAST |
++-	      FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, port_mask & 0x7ff);
+++	      FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, port_mask & 0x7ff) |
+++	      FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT,
+++			 airoha_mcast_pse_port & 0xf) |
+++	      AIROHA_FOE_IB2_PSE_QOS | AIROHA_FOE_IB2_FAST_PATH;
++ 	ip4->ib2 = ib2;
++ 
++ 	/* data: shaper default; etype = IPv4. */
++ 	ip4->data = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f);
++ 	ip4->l2.common.etype = ETH_P_IP;
+++
+++	/* Match the tagged multicast VLAN on ingress (0 = untagged). */
+++	if (airoha_mcast_vlan_id) {
+++		/* vlan1 is a raw VID, as upstream foe_entry_prepare writes it
+++		 * (l2->vlan1 = data->vlan.hdr[i].id).  Do not cpu_to_be16():
+++		 * that swaps 4060 (0x0fDC) into 0xDC0F (56335), matching a
+++		 * VLAN that does not exist. */
+++		ip4->l2.common.vlan1 = (u16)airoha_mcast_vlan_id;
+++		hwe.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_VLAN_LAYER, 1);
+++	}
+++
+++	/* L2 rewrite target: 01:00:5e + low 23 bits of the group address. */
+++	{
+++		u32 g = ntohl(grp_ip);
+++		u8 mc[ETH_ALEN] = { 0x01, 0x00, 0x5e,
+++				    (g >> 16) & 0x7f, (g >> 8) & 0xff,
+++				    g & 0xff };
+++
+++		ip4->l2.common.dest_mac_hi = get_unaligned_be32(mc);
+++		ip4->l2.common.dest_mac_lo = get_unaligned_be16(mc + 4);
+++	}
+++
+++	/* Source MAC: smac_id=0xf tells HW to keep the packet's original
+++	 * source MAC on the replicated copies (upstream commit_subflow_entry
+++	 * uses the same convention).  Without this the L2 rewrite source is
+++	 * zero, so egress frames carry 00:00:00:00:00:00 as sender. */
+++	ip4->l2.common.src_mac_hi = FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID, 0xf);
++ 
++ 	hash = airoha_ppe_foe_get_entry_hash(ppe, &hwe);
++ 
++--- a/drivers/net/ethernet/airoha/airoha_eth.h
+++++ b/drivers/net/ethernet/airoha/airoha_eth.h
++@@ -910,6 +910,8 @@
++ 			       __be32 src_ip, __be32 grp_ip, u16 port_mask,
++ 			       u8 ttl, u32 *hash_out);
++ int airoha_ppe_mcast_l3_remove(struct airoha_ppe_dev *dev, u32 hash);
+++extern int airoha_mcast_pse_port;
+++extern int airoha_mcast_vlan_id;
++ int airoha_ppe_init(struct airoha_eth *eth);
++ void airoha_ppe_deinit(struct airoha_eth *eth);
++ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
++--- a/drivers/net/ethernet/airoha/airoha_mcast_l3.c
+++++ b/drivers/net/ethernet/airoha/airoha_mcast_l3.c
++@@ -1,20 +1,38 @@
++ // SPDX-License-Identifier: GPL-2.0-only
++ /*
++- * Airoha EN7581 L3 multicast (ipmr MFC) hardware offload.
+++ * Airoha EN7581 multicast (S,G) hardware offload with a switchable backend.
++  *
++- * Uses the standard Linux MFC fib_notifier pattern; all hardware table
++- * programming is native Airoha PPE FOE (no vendor-specific code reused).
+++ *   backend=0 off  : no PPE entry, pure software ipmr (known-good fallback)
+++ *   backend=1 l2b  : native L2B multicast FOE keyed by group MAC + VLAN
+++ *   backend=2 l3   : IPv4-route FOE keyed by (S,G)
++  *
++- * LIMITATIONS (must be validated on real hardware):
++- *  - The PPE's handling of a MULTICAST PPE_PKT_TYPE_IPV4_ROUTE FOE
++- *    (TTL decrement / L3 header rewrite) is not documented upstream.
++- *  - Stock firmware uses a separate XPON "fwdtbl" for L3 multicast;
++- *    whether the PPE FOE path is equivalent is UNVERIFIED.
++- *  - VIF->GDM port mapping is board specific; a weak hook is provided for
++- *    board code to override.
+++ * Both backends share one MFC fib_notifier and one entry list; only the
+++ * commit path differs.  Switching removes every installed entry using the
+++ * hash saved at commit time before re-installing with the new backend, so a
+++ * stale BND entry can never occupy a slot and cause -EBUSY.
+++ *
+++ * Runtime control:
+++ *   /sys/module/airoha_mcast_l3/parameters/backend   (0/1/2, default 1)
+++ *   /sys/module/airoha_mcast_l3/parameters/port_mask (default 0x1f)
+++ *   /sys/module/airoha_eth/parameters/airoha_mcast_pse_port  (default 1)
+++ *   /sys/module/airoha_eth/parameters/airoha_mcast_vlan_id   (0=auto)
+++ *   /sys/kernel/debug/airoha_mcast/status            (read-only counters)
+++ *
+++ * pse_port and vlan_id live in airoha-eth (not this module) because the FOE
+++ * ib2 is assembled in airoha_ppe.c and both L2B and L3 backends must agree.
+++ * pse_port selects the QDMA/PSE egress bank: 1=GDM1 (lan2/3/4),
+++ * 9=GDM4 (2.5G lan1).  vlan_id is derived at boot from the IPTV plugin
+++ * (iptv.config.multicast_vlan) or the network VLAN device; 0 = no VLAN match.
+++ * Read both back via status.
+++ *
+++ * NOTE: The L3 (IPV4_ROUTE + MULTICAST) path is experimental.  Whether the
+++ * PPE decrements TTL and replicates to several ports for that entry type is
+++ * not documented upstream; validate on real hardware.  Set backend=0 to
+++ * fall back to software forwarding at any time.
++  */
++ 
++ #include <linux/module.h>
+++#include <linux/kernel.h>
++ #include <linux/mutex.h>
++ #include <linux/spinlock.h>
++ #include <linux/workqueue.h>
++@@ -22,30 +40,23 @@
++ #include <linux/rtnetlink.h>
++ #include <linux/mroute.h>
++ #include <linux/mroute_base.h>
++-#include <linux/if.h>
+++#include <linux/if_ether.h>
+++#include <linux/debugfs.h>
+++#include <linux/seq_file.h>
++ #include <net/fib_notifier.h>
++ #include <net/net_namespace.h>
++ 
++-#include <linux/soc/airoha/airoha_offload.h>
++ #include "airoha_eth.h"
++ 
++-extern int airoha_ppe_mcast_l3_commit(struct airoha_ppe_dev *dev,
++-				      __be32 src_ip, __be32 grp_ip,
++-				      u16 port_mask, u8 ttl, u32 *hash_out);
++-extern int airoha_ppe_mcast_l3_remove(struct airoha_ppe_dev *dev, u32 hash);
++-extern int airoha_mcast_l3_bind(struct airoha_ppe_dev *dev);
++-extern void airoha_mcast_l3_unbind(struct airoha_ppe_dev *dev);
++-
++-/* Board-specific VIF netdev -> GDM port id (0..10), <0 = unknown.
++- * Default: try to resolve via airoha_eth netdev private data; override in
++- * board code if the VIF sits behind a bridge/vlan. */
++-int __weak airoha_mcast_vif_to_port(struct net_device *dev)
++-{
++-	return -1;
++-}
++-EXPORT_SYMBOL_GPL(airoha_mcast_vif_to_port);
++-
++-#define MAX_TRACKED_VIFS 32
+++enum {
+++	MCAST_BACKEND_OFF = 0,
+++	MCAST_BACKEND_L2B = 1,
+++	MCAST_BACKEND_L3  = 2,
+++};
+++
+++static int backend = MCAST_BACKEND_L2B;
+++static int port_mask = 0x1f;
+++/* pse_port / vlan_id are defined in airoha_ppe.c and shared via extern. */
++ 
++ struct airoha_mfc_entry {
++ 	struct list_head list;
++@@ -53,8 +64,20 @@
++ 	u8 family;
++ 	u32 tb_id;
++ 	__be32 src, grp;
++-	u16 port_mask;
++ 	u32 hash;
+++	u8 backend;
+++	bool installed;
+++};
+++
+++/* Several (S,G) routes can map onto one multicast MAC.  The L2B backend
+++ * installs one FOE entry per group and reference-counts the MFC entries
+++ * that share it, so deleting one source cannot drop a live group. */
+++struct airoha_mc_group {
+++	struct list_head list;
+++	__be32 grp;
+++	u32 hash;
+++	unsigned int refs;
+++	bool installed;
++ };
++ 
++ struct airoha_mfc_event {
++@@ -65,33 +88,44 @@
++ 	struct mr_mfc *mfc;
++ };
++ 
++-struct airoha_vif_map {
++-	struct net_device *dev;		/* borrowed reference (RCU) */
++-	unsigned short vif_index;
++-};
++-
++ struct airoha_mcast_l3 {
++ 	struct mutex lock;
++ 	spinlock_t ev_lock;
++ 	struct list_head entries;
+++	struct list_head groups;
++ 	struct list_head events;
++ 	struct delayed_work work;
++ 	struct notifier_block fib_nb;
++ 	struct airoha_ppe_dev *dev;
++-	struct airoha_vif_map vif_map[MAX_TRACKED_VIFS];
+++	struct dentry *dbg_dir;
+++	int backend;
+++	int last_err;
+++	unsigned int commits;
+++	unsigned int removals;
++ 	bool stopping;
++ };
++ 
++ static struct airoha_mcast_l3 *g_l3;
++ 
++ static struct airoha_mfc_entry *
++-mfc_entry_find(struct airoha_mcast_l3 *l3, u8 family, u32 tb_id,
++-	       const struct mr_mfc *mfc)
+++mfc_entry_find(struct airoha_mcast_l3 *l3, const struct mr_mfc *mfc)
++ {
++ 	struct airoha_mfc_entry *e;
+++
++ 	list_for_each_entry(e, &l3->entries, list)
++-		if (e->family == family && e->tb_id == tb_id && e->mfc == mfc)
+++		if (e->mfc == mfc)
++ 			return e;
+++	return NULL;
+++}
+++
+++static struct airoha_mc_group *
+++mcast_group_find(struct airoha_mcast_l3 *l3, __be32 grp)
+++{
+++	struct airoha_mc_group *g;
+++
+++	list_for_each_entry(g, &l3->groups, list)
+++		if (g->grp == grp)
+++			return g;
++ 	return NULL;
++ }
++ 
++@@ -102,30 +136,176 @@
++ 	kfree(e);
++ }
++ 
++-/* Resolve MFC egress VIF ttls[] to a PPE port bitmap using the cached
++- * VIF->netdev map populated by the VIF notifier. */
++-static u16 mfc_ttls_to_port_mask(struct airoha_mcast_l3 *l3,
++-				 const struct mr_mfc *mfc)
+++static void mc_mac_from_grp(__be32 grp, u8 *mac)
+++{
+++	u32 a = ntohl(grp);
+++
+++	mac[0] = 0x01;
+++	mac[1] = 0x00;
+++	mac[2] = 0x5e;
+++	mac[3] = (a >> 16) & 0x7f;
+++	mac[4] = (a >> 8) & 0xff;
+++	mac[5] = a & 0xff;
+++}
+++
+++/* Only resolved MFC entries carry a valid ttls[].  Unresolved entries use
+++ * the other half of the union and must not be offloaded. */
+++static bool mfc_has_oif(const struct mr_mfc *mfc)
++ {
++ 	const unsigned char *ttls = mfc->mfc_un.res.ttls;
++-	u16 mask = 0;
++ 	int i;
++ 
++-	for (i = 0; i < MAX_TRACKED_VIFS; i++) {
++-		struct net_device *dev;
++-		int port;
++-
++-		if (!ttls[i])
++-			continue;
++-		dev = READ_ONCE(l3->vif_map[i].dev);
++-		if (!dev)
++-			continue;
++-		port = airoha_mcast_vif_to_port(dev);
++-		if (port < 0 || port >= 11)
++-			continue;
++-		mask |= BIT(port);
++-	}
++-	return mask;
+++	for (i = 0; i < MAXVIFS; i++)
+++		if (ttls[i])
+++			return true;
+++	return false;
+++}
+++
+++static int mcast_group_commit(struct airoha_mcast_l3 *l3,
+++			      struct airoha_mc_group *g)
+++{
+++	u8 mac[ETH_ALEN];
+++	u8 ip[16] = {};
+++	u32 hash = 0;
+++	int ret;
+++
+++	if (!l3->dev || g->installed)
+++		return 0;
+++
+++	mc_mac_from_grp(g->grp, mac);
+++	*(__be32 *)ip = g->grp;
+++
+++	ret = airoha_ppe_mcast_foe_commit(l3->dev, mac, ip, true,
+++					 (u16)port_mask,
+++					 (u16)airoha_mcast_vlan_id, 0,
+++					 5, &hash);
+++	if (ret)
+++		return ret;
+++
+++	g->hash = hash;
+++	g->installed = true;
+++	return 0;
+++}
+++
+++static void mcast_group_drop(struct airoha_mcast_l3 *l3, __be32 grp)
+++{
+++	struct airoha_mc_group *g = mcast_group_find(l3, grp);
+++
+++	if (!g)
+++		return;
+++	if (g->refs && --g->refs)
+++		return;
+++	if (g->installed && l3->dev) {
+++		airoha_ppe_mcast_foe_remove(l3->dev, g->hash);
+++		g->installed = false;
+++		l3->removals++;
+++	}
+++	list_del(&g->list);
+++	kfree(g);
+++}
+++
+++static void mcast_entry_commit(struct airoha_mcast_l3 *l3,
+++			       struct airoha_mfc_entry *e)
+++{
+++	struct airoha_mc_group *g;
+++	u32 hash = 0;
+++	int ret;
+++
+++	if (l3->backend == MCAST_BACKEND_OFF || !l3->dev)
+++		return;
+++	if (!mfc_has_oif(e->mfc))
+++		return;
+++
+++	if (l3->backend == MCAST_BACKEND_L2B) {
+++		g = mcast_group_find(l3, e->grp);
+++		if (!g) {
+++			g = kzalloc(sizeof(*g), GFP_KERNEL);
+++			if (!g) {
+++				l3->last_err = -ENOMEM;
+++				return;
+++			}
+++			g->grp = e->grp;
+++			list_add_tail(&g->list, &l3->groups);
+++		}
+++		ret = mcast_group_commit(l3, g);
+++		if (ret) {
+++			l3->last_err = ret;
+++			if (!g->refs) {
+++				list_del(&g->list);
+++				kfree(g);
+++			}
+++			return;
+++		}
+++		g->refs++;
+++		e->backend = MCAST_BACKEND_L2B;
+++		e->installed = false;
+++		l3->commits++;
+++		return;
+++	}
+++
+++	ret = airoha_ppe_mcast_l3_commit(l3->dev, e->src, e->grp,
+++					(u16)port_mask, 1, &hash);
+++	if (ret) {
+++		l3->last_err = ret;
+++		return;
+++	}
+++	e->hash = hash;
+++	e->backend = MCAST_BACKEND_L3;
+++	e->installed = true;
+++	l3->commits++;
+++}
+++
+++static void mcast_entry_remove(struct airoha_mcast_l3 *l3,
+++			       struct airoha_mfc_entry *e)
+++{
+++	if (e->installed && l3->dev) {
+++		airoha_ppe_mcast_l3_remove(l3->dev, e->hash);
+++		e->installed = false;
+++		l3->removals++;
+++	}
+++	if (e->backend == MCAST_BACKEND_L2B)
+++		mcast_group_drop(l3, e->grp);
+++}
+++
+++/* Serialize against the workqueue, drop every entry with its ORIGINAL hash,
+++ * then rebuild the whole list with the new backend. */
+++static int airoha_mcast_backend_switch(int new_backend)
+++{
+++	struct airoha_mcast_l3 *l3 = g_l3;
+++	struct airoha_mfc_entry *e;
+++	struct airoha_mc_group *g, *gn;
+++
+++	if (!l3)
+++		return -ENODEV;
+++	if (new_backend < MCAST_BACKEND_OFF || new_backend > MCAST_BACKEND_L3)
+++		return -EINVAL;
+++
+++	cancel_delayed_work_sync(&l3->work);
+++	mutex_lock(&l3->lock);
+++
+++	list_for_each_entry(e, &l3->entries, list) {
+++		if (e->installed && l3->dev) {
+++			airoha_ppe_mcast_l3_remove(l3->dev, e->hash);
+++			e->installed = false;
+++		}
+++		e->backend = MCAST_BACKEND_OFF;
+++	}
+++	list_for_each_entry_safe(g, gn, &l3->groups, list) {
+++		if (g->installed && l3->dev)
+++			airoha_ppe_mcast_foe_remove(l3->dev, g->hash);
+++		list_del(&g->list);
+++		kfree(g);
+++	}
+++
+++	l3->backend = new_backend;
+++	l3->last_err = 0;
+++
+++	if (new_backend != MCAST_BACKEND_OFF) {
+++		list_for_each_entry(e, &l3->entries, list)
+++			mcast_entry_commit(l3, e);
+++	}
+++	mutex_unlock(&l3->lock);
+++	return 0;
++ }
++ 
++ static void airoha_mcast_l3_work(struct work_struct *work)
++@@ -145,35 +325,27 @@
++ 		struct mfc_cache *c = (struct mfc_cache *)ev->mfc;
++ 
++ 		if (ev->event == FIB_EVENT_ENTRY_DEL) {
++-			e = mfc_entry_find(l3, ev->family, ev->tb_id, ev->mfc);
+++			e = mfc_entry_find(l3, ev->mfc);
++ 			if (e) {
++-				if (l3->dev)
++-					airoha_ppe_mcast_l3_remove(l3->dev, e->hash);
+++				mcast_entry_remove(l3, e);
++ 				list_del(&e->list);
++ 				mfc_entry_release(e);
++ 			}
++ 		} else if (c) {
++-			e = mfc_entry_find(l3, ev->family, ev->tb_id, ev->mfc);
+++			e = mfc_entry_find(l3, ev->mfc);
++ 			if (!e) {
++ 				e = kzalloc(sizeof(*e), GFP_KERNEL);
++ 				if (!e)
++ 					goto next;
++-				e->family = ev->family;
++-				e->tb_id = ev->tb_id;
++ 				e->mfc = ev->mfc;
++-				mr_cache_hold(e->mfc);
++ 				e->src = c->mfc_origin;
++ 				e->grp = c->mfc_mcastgrp;
++ 				list_add_tail(&e->list, &l3->entries);
++-				ev->mfc = NULL; /* ownership transferred */
+++				ev->mfc = NULL;
+++			} else {
+++				mcast_entry_remove(l3, e);
++ 			}
++-			e->port_mask = mfc_ttls_to_port_mask(l3, e->mfc);
++-			if (l3->dev && e->port_mask) {
++-				u32 hash = 0;
++-				if (!airoha_ppe_mcast_l3_commit(l3->dev, e->src,
++-						e->grp, e->port_mask, 1, &hash))
++-					e->hash = hash;
++-			}
+++			mcast_entry_commit(l3, e);
++ 		}
++ next:
++ 		if (ev->mfc)
++@@ -190,12 +362,12 @@
++ 	struct airoha_mcast_l3 *l3 = container_of(nb, struct airoha_mcast_l3,
++ 						 fib_nb);
++ 	struct fib_notifier_info *info = ptr;
+++	struct mfc_entry_notifier_info *men;
++ 	struct airoha_mfc_event *ev;
++-	struct mfc_entry_notifier_info *men;
++ 
++ 	if (READ_ONCE(l3->stopping) || !l3->dev)
++ 		return NOTIFY_DONE;
++-	if (info->family != RTNL_FAMILY_IPMR)
+++	if (!info || info->family != RTNL_FAMILY_IPMR)
++ 		return NOTIFY_DONE;
++ 	if (event != FIB_EVENT_ENTRY_ADD && event != FIB_EVENT_ENTRY_REPLACE &&
++ 	    event != FIB_EVENT_ENTRY_DEL)
++@@ -209,8 +381,6 @@
++ 	if (!ev)
++ 		return NOTIFY_DONE;
++ 	ev->event = event;
++-	ev->family = info->family;
++-	ev->tb_id = men->tb_id;
++ 	ev->mfc = men->mfc;
++ 	mr_cache_hold(ev->mfc);
++ 
++@@ -221,36 +391,11 @@
++ 	return NOTIFY_DONE;
++ }
++ 
++-/* VIF events carry the net_device; cache vif_index -> dev for MFC mapping. */
++-static void airoha_mcast_l3_vif_event(struct airoha_mcast_l3 *l3,
++-				      unsigned long event, void *ptr)
++-{
++-	struct vif_entry_notifier_info *ven = ptr;
++-
++-	if (ven->vif_index >= MAX_TRACKED_VIFS)
++-		return;
++-	spin_lock_bh(&l3->ev_lock);
++-	if (event == FIB_EVENT_VIF_DEL)
++-		WRITE_ONCE(l3->vif_map[ven->vif_index].dev, NULL);
++-	else
++-		WRITE_ONCE(l3->vif_map[ven->vif_index].dev, ven->dev);
++-	spin_unlock_bh(&l3->ev_lock);
++-}
++-
++-/* Combined notifier: handles MFC and VIF events on the IPMR family. */
++ static int airoha_mcast_l3_notifier(struct notifier_block *nb,
++ 				    unsigned long event, void *ptr)
++ {
++-	struct airoha_mcast_l3 *l3 = container_of(nb, struct airoha_mcast_l3,
++-						 fib_nb);
++-	struct fib_notifier_info *info = ptr;
++-
++-	if (!info || info->family != RTNL_FAMILY_IPMR)
+++	if (event == FIB_EVENT_VIF_ADD || event == FIB_EVENT_VIF_DEL)
++ 		return NOTIFY_DONE;
++-	if (event == FIB_EVENT_VIF_ADD || event == FIB_EVENT_VIF_DEL) {
++-		airoha_mcast_l3_vif_event(l3, event, ptr);
++-		return NOTIFY_DONE;
++-	}
++ 	return airoha_mcast_l3_fib_event(nb, event, ptr);
++ }
++ 
++@@ -263,9 +408,13 @@
++ 		return -ENODEV;
++ 	mutex_lock(&l3->lock);
++ 	l3->dev = dev;
+++	l3->backend = READ_ONCE(backend);
++ 	mutex_unlock(&l3->lock);
++ 
++ 	ret = register_fib_notifier(&init_net, &l3->fib_nb, NULL, NULL);
+++	if (ret)
+++		pr_warn("airoha_mcast_l3: fib notifier registration failed: %d\n",
+++			ret);
++ 	return ret;
++ }
++ EXPORT_SYMBOL_GPL(airoha_mcast_l3_bind);
++@@ -274,26 +423,85 @@
++ {
++ 	struct airoha_mcast_l3 *l3 = g_l3;
++ 	struct airoha_mfc_entry *e, *n;
++-	int i;
++ 
++ 	if (!l3)
++ 		return;
++ 	WRITE_ONCE(l3->stopping, true);
++ 	unregister_fib_notifier(&init_net, &l3->fib_nb);
++ 	cancel_delayed_work_sync(&l3->work);
+++	airoha_mcast_backend_switch(MCAST_BACKEND_OFF);
++ 
++ 	mutex_lock(&l3->lock);
++ 	list_for_each_entry_safe(e, n, &l3->entries, list) {
++ 		list_del(&e->list);
++ 		mfc_entry_release(e);
++ 	}
++-	for (i = 0; i < MAX_TRACKED_VIFS; i++)
++-		WRITE_ONCE(l3->vif_map[i].dev, NULL);
++ 	l3->dev = NULL;
++ 	mutex_unlock(&l3->lock);
++ 	WRITE_ONCE(l3->stopping, false);
++ }
++ EXPORT_SYMBOL_GPL(airoha_mcast_l3_unbind);
+++
+++static int backend_set(const char *val, const struct kernel_param *kp)
+++{
+++	int n, ret;
+++
+++	ret = kstrtoint(val, 0, &n);
+++	if (ret || n < MCAST_BACKEND_OFF || n > MCAST_BACKEND_L3)
+++		return -EINVAL;
+++	ret = airoha_mcast_backend_switch(n);
+++	if (ret)
+++		return ret;
+++	return param_set_int(val, kp);
+++}
+++
+++static const struct kernel_param_ops backend_ops = {
+++	.set = backend_set,
+++	.get = param_get_int,
+++};
+++
+++module_param_cb(backend, &backend_ops, &backend, 0644);
+++MODULE_PARM_DESC(backend, "0=off (software ipmr), 1=l2b (default), 2=l3");
+++module_param(port_mask, int, 0644);
+++MODULE_PARM_DESC(port_mask, "PORT_AG egress mask (default 0x1f)");
+++
+++static int mcast_status_show(struct seq_file *s, void *unused)
+++{
+++	struct airoha_mcast_l3 *l3 = g_l3;
+++	struct airoha_mfc_entry *e;
+++	struct airoha_mc_group *g;
+++	static const char *const names[] = { "off", "l2b", "l3" };
+++	unsigned int n_entries = 0, n_groups = 0, n_installed = 0;
+++
+++	if (!l3) {
+++		seq_puts(s, "not initialized\n");
+++		return 0;
+++	}
+++	mutex_lock(&l3->lock);
+++	list_for_each_entry(e, &l3->entries, list) {
+++		n_entries++;
+++		if (e->installed)
+++			n_installed++;
+++	}
+++	list_for_each_entry(g, &l3->groups, list)
+++		if (g->installed)
+++			n_groups++;
+++	seq_printf(s, "backend      %d (%s)\n", l3->backend,
+++		   names[l3->backend]);
+++	seq_printf(s, "port_mask    0x%02x\n", port_mask);
+++	seq_printf(s, "pse_port     %d\n", airoha_mcast_pse_port);
+++	seq_printf(s, "vlan_id      %d\n", airoha_mcast_vlan_id);
+++	seq_printf(s, "entries      %u\n", n_entries);
+++	seq_printf(s, "l3_installed %u\n", n_installed);
+++	seq_printf(s, "l2b_groups   %u\n", n_groups);
+++	seq_printf(s, "commits      %u\n", l3->commits);
+++	seq_printf(s, "removals     %u\n", l3->removals);
+++	seq_printf(s, "last_err     %d\n", l3->last_err);
+++	seq_printf(s, "ppe_bound    %s\n", l3->dev ? "yes" : "no");
+++	mutex_unlock(&l3->lock);
+++	return 0;
+++}
+++DEFINE_SHOW_ATTRIBUTE(mcast_status);
++ 
++ static int __init airoha_mcast_l3_init(void)
++ {
++@@ -305,9 +513,14 @@
++ 	mutex_init(&l3->lock);
++ 	spin_lock_init(&l3->ev_lock);
++ 	INIT_LIST_HEAD(&l3->entries);
+++	INIT_LIST_HEAD(&l3->groups);
++ 	INIT_LIST_HEAD(&l3->events);
++ 	INIT_DELAYED_WORK(&l3->work, airoha_mcast_l3_work);
++ 	l3->fib_nb.notifier_call = airoha_mcast_l3_notifier;
+++	l3->backend = backend;
+++	l3->dbg_dir = debugfs_create_dir("airoha_mcast", NULL);
+++	debugfs_create_file("status", 0444, l3->dbg_dir, NULL,
+++			    &mcast_status_fops);
++ 	g_l3 = l3;
++ 	return 0;
++ }
++@@ -319,6 +532,7 @@
++ 
++ 	if (!l3)
++ 		return;
+++	debugfs_remove_recursive(l3->dbg_dir);
++ 	list_for_each_entry_safe(ev, n, &l3->events, list) {
++ 		if (ev->mfc)
++ 			mr_cache_put(ev->mfc);
++@@ -332,4 +546,4 @@
++ module_init(airoha_mcast_l3_init);
++ module_exit(airoha_mcast_l3_exit);
++ MODULE_LICENSE("GPL");
++-MODULE_DESCRIPTION("Airoha EN7581 L3 multicast (MFC) hardware offload");
+++MODULE_DESCRIPTION("Airoha EN7581 multicast offload (switchable l2b/l3 backend)");

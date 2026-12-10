@@ -1,0 +1,363 @@
+#!/bin/sh
+# ============================================================================
+# EN7581/AN7581 组播硬件加速 - 真机自动验证脚本
+#
+# 用法（刷机后上传到光猫执行）：
+#   scp mcast-verify.sh root@192.168.1.1:/tmp/
+#   ssh root@192.168.1.1 'sh /tmp/mcast-verify.sh'
+#
+# 自动验证三项硬件语义：
+#   1. PORT_AG 是端口掩码还是组索引（三次写入线性测试）
+#   2. AN7581 native L2B 的 ib2 偏移
+#   3. PPE 对 L3 组播的 TTL 处理
+#
+# 输出报告：/tmp/mcast-verify-report.txt（屏幕也会显示）
+# 脚本只读硬件状态 + 写自己的测试表项，不改系统配置、不影响单播/上网。
+#
+# 修复记录（2026-12-09）：
+#   - 旧版只在第一次写入 port_mask=0x1f 时打 PASS，后两次线性测试只打印不参与判定，
+#     导致表项 -EBUSY 未更新时仍报 PASS。现在三次结果全部纳入判定。
+#   - 旧版清理表项用的参数与写入不一致（VLAN 参数写成 0），删不掉残留表项，
+#     下次运行必然 -EBUSY。现在 del/add 使用完全相同的参数并逐次清理。
+#   - 旧版 MFC 计数把表头算进去；上游接口固定猜 pon0（实际组播在 VLAN 子接口）；
+#     PPE 表项只 grep 测试组 239.1.1.1，真实 226.x 表项永远看不到；
+#     空 pcap（仅 24 字节文件头）仍会打 "[OK] 无坏校验和"。均已修正。
+#   - TTL 递减 1 只证明 L3 转发正常（内核 ipmr 软件转发同样会减），
+#     不再据此断言 "PPE 做了硬件转发"。
+#   - "组播 FOE 表项数" 原用 grep '(22[4-9]|23[0-9])\.' 扫整行，
+#     会把 UNB 槽位 new= 的随机字节和 122.227.x / 38.230.x 单播 IP
+#     误判成组播表项。现在只解析 orig= 的目的地址且只认 BND 行。
+#   - find_foe_by_mac 只认 BND 行；del 不再吞掉错误输出，便于识别
+#     旧固件 ECNT_IGMP_ENTRY_DEL 被 commit() -EBUSY 短路的驱动 bug。
+# ============================================================================
+
+REPORT=${REPORT:-/tmp/mcast-verify-report.txt}
+DBG=${DBG:-/sys/kernel/debug/ppe/entries}
+GRP="239.1.1.1"
+MAC="01:00:5e:01:01:01"
+OUT_IF=""
+VLAN_A="0x8100 0x64 0x8100 0x65"
+
+V12="SKIP"
+V3="SKIP"
+L3_HW="未判定"
+
+: > "$REPORT"
+log() {
+    echo "$*" | tee -a "$REPORT"
+}
+sec() {
+    log ""
+    log "============================================================"
+    log "$*"
+    log "============================================================"
+}
+
+log "EN7581 组播硬件加速验证报告"
+log "时间: $(date)"
+log "内核: $(uname -r)"
+
+# ---------- 环境检查 ----------
+sec "0. 环境检查"
+
+if [ -d /sys/kernel/debug/ppe ]; then
+    log "[OK] debugfs ppe 节点存在"
+else
+    mount -t debugfs none /sys/kernel/debug 2>/dev/null
+    if [ -d /sys/kernel/debug/ppe ]; then
+        log "[OK] 已挂载 debugfs，ppe 节点存在"
+    else
+        log "[FAIL] /sys/kernel/debug/ppe 不存在 - CONFIG_DEBUG_FS 未开或驱动未加载"
+        log "       跳过所有 FOE 表项验证"
+    fi
+fi
+
+if [ -f "$DBG" ]; then
+    log "[OK] ppe/entries 可读"
+else
+    log "[WARN] ppe/entries 不存在，验证 1/2 无法进行"
+fi
+
+if command -v tcpdump >/dev/null 2>&1; then
+    log "[OK] tcpdump 可用"
+else
+    log "[WARN] tcpdump 不可用，验证 3 只能看 debugfs"
+fi
+
+ECNT=$(command -v ecnt_igmp_cmd 2>/dev/null)
+if [ -n "$ECNT" ] && [ -x "$ECNT" ]; then
+    log "[OK] ecnt_igmp_cmd 可用: $ECNT"
+else
+    log "[WARN] ecnt_igmp_cmd 不可用 - 验证 1/2 需要手动写表项"
+    ECNT=""
+fi
+
+if [ -f /proc/net/ip_mr_cache ]; then
+    log "[OK] /proc/net/ip_mr_cache 存在 (L3 MFC 可用)"
+else
+    log "[WARN] /proc/net/ip_mr_cache 不存在 - CONFIG_IP_MROUTE 未开"
+fi
+
+# 探测组播出口（br-lan 或第一个 lan 口）
+for ifc in br-lan lan1 eth0; do
+    if [ -d "/sys/class/net/$ifc" ]; then
+        OUT_IF="$ifc"
+        break
+    fi
+done
+log "组播出口接口: ${OUT_IF:-未探测到}"
+
+# ---------- 工具函数 ----------
+find_foe_by_mac() {
+    [ -f "$DBG" ] || return 1
+    # UNB 是未初始化/已失效槽位，字段是随机字节；只认 BND 才有意义
+    grep -i "$1" "$DBG" 2>/dev/null | grep ' BND ' | head -1
+}
+
+extract_ib2() {
+    echo "$1" | sed -n 's/.*ib2=\([0-9a-fA-F]*\).*/\1/p'
+}
+
+DEL_LAST=""
+DEL_RC=0
+del_entry() {
+    DEL_LAST=$($ECNT set_entry_del ipv4 "$GRP" "$MAC" "$1" 0 5 $VLAN_A 2>&1)
+    DEL_RC=$?
+}
+
+add_entry() {
+    $ECNT set_entry_add ipv4 "$GRP" "$MAC" "$1" 0 5 $VLAN_A 2>&1
+}
+
+# ---------- 验证 1 + 2：PORT_AG 与 L2B 偏移 ----------
+sec "验证 1 & 2: PORT_AG 语义 + L2B 偏移"
+
+log "注: AN7581 的 debugfs 对 PPE_PKT_TYPE_BRIDGE 读的是 native L2B 布局的 ib2，"
+log "    不是 struct airoha_foe_bridge 那套模板；下面按 native L2B 的位域解析。"
+
+if [ -n "$ECNT" ]; then
+    # 先清掉历史残留（旧版清理参数不一致会留下表项，导致 add 全部 -EBUSY）
+    for pm0 in 0x1f 0x1 0x2; do del_entry "$pm0"; done
+    sleep 1
+
+    RESULTS=""
+    for pm in 0x1f 0x1 0x2; do
+        del_entry "$pm"
+        ADD_OUT=$(add_entry "$pm")
+        sleep 1
+        line=$(find_foe_by_mac "$MAC")
+        ib2hex=$(extract_ib2 "$line")
+        if [ -z "$ib2hex" ]; then
+            log "  写入 port_mask=$pm -> 未读到 FOE 表项 (add: $ADD_OUT)"
+            RESULTS="$RESULTS none"
+            continue
+        fi
+        ib2dec=$((0x$ib2hex))
+        port_ag=$(( (ib2dec >> 13) & 0x7ff ))
+        mc=$(( (ib2dec >> 11) & 1 ))
+        log "  写入 port_mask=$pm -> ib2=0x$ib2hex MULTICAST=$mc PORT_AG=0x$(printf '%03x' $port_ag) ($port_ag)"
+        log "    $line"
+        log "    add 返回: $ADD_OUT"
+        RESULTS="$RESULTS $port_ag"
+    done
+
+    GOT=$(echo "$RESULTS" | tr -s ' ' | sed 's/^ //;s/ $//')
+    log "  PORT_AG 序列 (0x1f / 0x1 / 0x2): $GOT  (期望: 31 1 2)"
+    if [ "$GOT" = "31 1 2" ]; then
+        V12="PASS"
+        log "[PASS] PORT_AG 随 port_mask 线性变化，端口掩码假设成立"
+    elif [ "$GOT" = "31 31 31" ]; then
+        V12="FAIL"
+        log "[FAIL] 三次 PORT_AG 都是 31 —— 表项根本没被更新"
+        log "       原因: 同 MAC 的旧表项占着 hash 槽位，set_entry_add 返回 -EBUSY"
+        log "       （旧版脚本只校验第一次写入就打 PASS，那是假阳性）"
+        if [ "$DEL_RC" -ne 0 ] || echo "$DEL_LAST" | grep -qi 'busy'; then
+            log "       set_entry_del 同样失败: 固件的 ECNT_IGMP_ENTRY_DEL 仍调用"
+            log "       commit()，遇已 BIND 表项被 -EBUSY 短路，remove() 从未执行。"
+            log "       CI 001 已改为 airoha_ppe_mcast_foe_hash() 纯算 hash，需重编固件。"
+        fi
+    else
+        V12="FAIL"
+        log "[FAIL] PORT_AG 未随写入值线性变化: 期望 31/1/2，实测 $GOT"
+        log "       PORT_AG 可能不是端口掩码，而是组索引；或 ib2 位域/布局假设不对"
+    fi
+else
+    V12="SKIP"
+    log "[SKIP] 无 ecnt_igmp_cmd，跳过自动写表"
+    log "       请手动写表后 grep '$MAC' $DBG 并把输出贴回"
+fi
+
+# ---------- 验证 3：L3 组播 ----------
+sec "验证 3: L3 组播转发 / 硬件表项"
+
+if [ -f /proc/net/ip_mr_cache ]; then
+    log "当前 MFC 表 (ip_mr_cache):"
+    head -20 /proc/net/ip_mr_cache 2>/dev/null | tee -a "$REPORT"
+    # 表头是 "Group ..."，必须排除，否则会把表头算成一个 MFC 条目
+    MFC_LINES=$(grep -vE '^Group|^$' /proc/net/ip_mr_cache 2>/dev/null | grep -c .)
+    log ""
+    log "有效 MFC 条目数: $MFC_LINES"
+fi
+
+log ""
+log "PPE IPv4 3T / 5T 表项示例（前 10 行）:"
+if [ -f "$DBG" ]; then
+    grep -E 'IPv4 (3T|5T)' "$DBG" 2>/dev/null | head -10 | tee -a "$REPORT"
+    # 必须只解析 orig= 里的目的地址、且只认 BND 行。
+    # 整行 grep '22[4-9]\.' 会把 UNB 槽位里 new= 的随机字节、
+    # 以及 122.227.x / 38.230.x 这类单播 IP 误判成组播表项。
+    MC_LINES=$(awk '
+        /IPv4 (3T|5T)/ && / BND / {
+            if (match($0, /orig=[^ ]+/)) {
+                f = substr($0, RSTART + 5, RLENGTH - 5)
+                n = split(f, a, /->/)
+                d = a[n]
+                sub(/:.*/, "", d)
+                split(d, o, /\./)
+                if (o[1] + 0 >= 224 && o[1] + 0 <= 239) print
+            }
+        }' "$DBG" 2>/dev/null)
+    MC_N=$(printf '%s\n' "$MC_LINES" | grep -c .)
+    log "目的地址在 224~239.x 且状态为 BND 的 IPv4 表项数: $MC_N"
+    if [ "$MC_N" -gt 0 ]; then
+        printf '%s\n' "$MC_LINES" | head -10 | tee -a "$REPORT"
+        L3_HW="有候选表项 (未验 packets)"
+        log "[INFO] 存在候选组播 FOE 表项 —— 只是候选，仍需其 packets 随真实流量增长"
+    else
+        L3_HW="无 (S,G) FOE 表项"
+        log "[FAIL] PPE 无目的地址为 224~239 的 BND IPv4 表项 —— L3 组播未卸载到硬件"
+        log "       已知原因: airoha_mcast_vif_to_port() 仍是 __weak 空实现(return -1)，"
+        log "       port_mask 恒为 0，airoha_ppe_mcast_l3_commit() 一次都不会被调用"
+    fi
+fi
+
+# 探测上游接口：组播 VLAN 因地区而异，不写死 VID。
+# 优先用 omcproxy.uplink 解析出的 device（如 pon0.4060），再兜底任意 pon0.<VID>。
+UP_IF=""
+cfg_up=$(uci -q get omcproxy.@proxy[0].uplink 2>/dev/null)
+if [ -n "$cfg_up" ]; then
+    cfg_dev=$(uci -q get "network.$cfg_up.device" 2>/dev/null)
+    [ -z "$cfg_dev" ] && cfg_dev=$(uci -q get "network.$cfg_up.ifname" 2>/dev/null)
+    if [ -n "$cfg_dev" ] && [ -d "/sys/class/net/$cfg_dev" ] && [ "$cfg_dev" != "$OUT_IF" ]; then
+        UP_IF="$cfg_dev"
+    fi
+fi
+if [ -z "$UP_IF" ]; then
+    for ifc in /sys/class/net/pon0.* /sys/class/net/eth1 /sys/class/net/wan /sys/class/net/eth0; do
+        dev=${ifc##*/}
+        [ -d "$ifc" ] && [ "$dev" != "$OUT_IF" ] && { UP_IF="$dev"; break; }
+    done
+fi
+log ""
+log "上游接口(从 omcproxy.uplink 解析，未写死 VID): ${UP_IF:-未探测到}"
+
+if command -v tcpdump >/dev/null 2>&1 && [ -n "$OUT_IF" ]; then
+    log ""
+    log ">>> 需要真实组播流量才能验证 TTL <<<"
+    log "请让下挂设备播放组播（IPTV App / 组播播放器），12 秒抓包期间保持播放。"
+    log ""
+
+    tcpdump -i "$OUT_IF" -nn -vv udp and multicast -c 5 -w /tmp/mcast_verify.pcap >/dev/null 2>&1 &
+    TPID=$!
+    if [ -n "$UP_IF" ]; then
+        tcpdump -i "$UP_IF" -nn -vv udp and multicast -c 5 -w /tmp/mcast_verify_up.pcap >/dev/null 2>&1 &
+        UPID=$!
+    fi
+    sleep 12
+    kill $TPID 2>/dev/null
+    wait $TPID 2>/dev/null
+    [ -n "$UP_IF" ] && { kill $UPID 2>/dev/null; wait $UPID 2>/dev/null; }
+
+    DOWN_N=$(tcpdump -nn -r /tmp/mcast_verify.pcap 2>/dev/null | grep -c .)
+    UP_N=0
+    [ -n "$UP_IF" ] && UP_N=$(tcpdump -nn -r /tmp/mcast_verify_up.pcap 2>/dev/null | grep -c .)
+    log "下游实际抓到包数: $DOWN_N；上游($UP_IF)实际抓到包数: $UP_N"
+
+    if [ "$DOWN_N" -eq 0 ]; then
+        V3="SKIP"
+        log "[SKIP] 本次未抓到任何 UDP 组播包 —— L3 TTL 判定不成立，本次没有验证加速"
+        log "       排查: 下挂设备是否真的在播组播 / MFC 是否建立 / 出口 $OUT_IF 是否正确"
+        log "       （旧版把只有 24 字节文件头的空 pcap 当成成功，还会打 '[OK] 无坏校验和'）"
+    else
+        log "下游抓包完成: /tmp/mcast_verify.pcap ($(wc -c < /tmp/mcast_verify.pcap) 字节)"
+        log "下游 TTL 分布:"
+        tcpdump -nn -vv -r /tmp/mcast_verify.pcap 2>/dev/null | grep -o 'ttl [0-9]*' | sort | uniq -c | tee -a "$REPORT"
+
+        if [ "$UP_N" -gt 0 ]; then
+            log "上游抓包完成: /tmp/mcast_verify_up.pcap ($UP_IF)"
+            log "上游 TTL 分布:"
+            tcpdump -nn -vv -r /tmp/mcast_verify_up.pcap 2>/dev/null | grep -o 'ttl [0-9]*' | sort | uniq -c | tee -a "$REPORT"
+            DOWN_TTL=$(tcpdump -nn -vv -r /tmp/mcast_verify.pcap 2>/dev/null | grep -o 'ttl [0-9]*' | head -1 | awk '{print $2}')
+            UP_TTL=$(tcpdump -nn -vv -r /tmp/mcast_verify_up.pcap 2>/dev/null | grep -o 'ttl [0-9]*' | head -1 | awk '{print $2}')
+            if [ -n "$DOWN_TTL" ] && [ -n "$UP_TTL" ]; then
+                DIFF=$((UP_TTL - DOWN_TTL))
+                log "对比: 上游 TTL=$UP_TTL, 下游 TTL=$DOWN_TTL (差值 $DIFF)"
+                if [ "$DIFF" -eq 1 ]; then
+                    V3="INFO"
+                    log "[INFO] TTL 递减 1 只说明 L3 转发正常（内核 ipmr 软件转发同样会减）"
+                    log "       不能再据此断言 'PPE 做了硬件转发'，硬件需 (S,G) FOE 表项佐证"
+                elif [ "$DIFF" -eq 0 ]; then
+                    V3="INFO"
+                    log "[INFO] TTL 未递减 —— 可能走 L2 桥路径，或桥接 fastpath 的 TTL 保留补丁生效"
+                else
+                    V3="WARN"
+                    log "[WARN] TTL 差值 $DIFF 异常，需人工核对"
+                fi
+            fi
+        else
+            log "[WARN] 上游未抓到包，无法对比 TTL；仅看下游"
+        fi
+
+        log ""
+        log "校验和错误:"
+        if tcpdump -nn -vv -r /tmp/mcast_verify.pcap 2>/dev/null | grep -i 'bad.*cksum' >/dev/null; then
+            log "[FAIL] 发现坏校验和 - PPE 可能未重算 L3 头"
+        else
+            log "[OK] 无坏校验和"
+        fi
+    fi
+else
+    V3="SKIP"
+    log "[SKIP] 无 tcpdump 或未探测到出口接口"
+fi
+
+# ---------- 系统状态 ----------
+sec "补充: 系统状态"
+
+log "dmesg 中的组播/PPE 相关日志:"
+dmesg 2>/dev/null | grep -iE 'mcast|igmp|ppe|airoha' | tail -20 | tee -a "$REPORT"
+
+log ""
+log "已加载模块:"
+lsmod 2>/dev/null | grep -iE 'airoha|mcast|igmp' | tee -a "$REPORT"
+
+# ---------- 清理 ----------
+if [ -n "$ECNT" ]; then
+    DEL_FAIL=0
+    for pm0 in 0x1f 0x1 0x2; do
+        del_entry "$pm0"
+        [ "$DEL_RC" -eq 0 ] || DEL_FAIL=1
+    done
+    sleep 1
+    if [ -n "$(find_foe_by_mac "$MAC")" ]; then
+        log ""
+        log "[WARN] 测试 BND 表项仍在 —— 下次 set_entry_add 必然 -EBUSY"
+        [ "$DEL_FAIL" -eq 0 ] || log "       set_entry_del 返回失败，属固件 DEL 路径 bug（见验证 1&2）"
+    else
+        log ""
+        log "[OK] 已无 BND 测试表项"
+        [ "$DEL_FAIL" -eq 0 ] || log "       注意: del 返回失败但表项已消失，可能是 PPE 老化而非 del 生效"
+    fi
+fi
+
+# ---------- 结论汇总 ----------
+sec "结论汇总"
+log "验证 1&2 (L2B PORT_AG 线性测试): $V12"
+log "验证 3   (L3 组播 TTL / 抓包)   : $V3"
+log "PPE 组播 FOE 表项               : $L3_HW"
+log ""
+log "判读: 只有「PPE 存在 (S,G) 表项 且 该表项 packets 随真实组播流量增长」才算 L3 硬件加速生效。"
+log "      TTL 递减 1、无坏校验和、L2B 写入 success 都只是必要不充分条件。"
+
+sec "报告完成"
+log "完整报告: $REPORT"

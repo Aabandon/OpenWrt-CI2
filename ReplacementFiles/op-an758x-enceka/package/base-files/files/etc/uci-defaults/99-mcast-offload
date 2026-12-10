@@ -1,0 +1,8 @@
+#!/bin/sh
+
+[ -x /etc/init.d/mcast_offload ] || exit 0
+
+/etc/init.d/mcast_offload enable
+/etc/init.d/mcast_offload start
+
+exit 0

@@ -1,0 +1,4 @@
+config mcast_offload 'config'
+	option backend '1'
+	option port_mask '31'
+	option pse_port '1'

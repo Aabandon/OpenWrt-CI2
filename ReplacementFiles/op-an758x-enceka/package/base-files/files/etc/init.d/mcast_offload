@@ -1,0 +1,75 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+USE_PROCD=1
+
+L3_SYSFS=/sys/module/airoha_mcast_l3/parameters
+ETH_SYSFS=/sys/module/airoha_eth/parameters
+
+. /lib/functions.sh
+
+# Derive the multicast VLAN id from config instead of hardcoding it.
+# Priority: mcast_offload.vlan_id override -> IPTV plugin -> network device.
+resolve_vlan_id() {
+	local override plugin_vid uplink mc_dev vid
+
+	config_get override config vlan_id ""
+	[ -n "$override" ] && { echo "$override"; return; }
+
+	plugin_vid=$(uci -q get iptv.config.multicast_vlan 2>/dev/null)
+	[ -n "$plugin_vid" ] && { echo "$plugin_vid"; return; }
+
+	uplink=$(uci -q get omcproxy.@proxy[0].uplink 2>/dev/null)
+	[ -n "$uplink" ] && {
+		mc_dev=$(uci -q get "network.$uplink.device" 2>/dev/null)
+		vid=${mc_dev##*.}
+		[ "$vid" != "$mc_dev" ] && [ -n "$vid" ] && { echo "$vid"; return; }
+	}
+
+	mc_dev=$(uci -q get network.iptv_mc.device 2>/dev/null)
+	vid=${mc_dev##*.}
+	[ "$vid" != "$mc_dev" ] && [ -n "$vid" ] && { echo "$vid"; return; }
+
+	echo 0
+}
+
+apply_backend() {
+	local backend port_mask pse_port vlan_id found=0
+
+	config_load mcast_offload
+	config_get backend config backend 1
+	config_get port_mask config port_mask 31
+	config_get pse_port config pse_port 1
+	vlan_id=$(resolve_vlan_id)
+
+	[ -w "$L3_SYSFS/backend" ] || {
+		logger -t mcast_offload "kernel parameter node missing, backend not set"
+		return 0
+	}
+
+	[ -w "$L3_SYSFS/port_mask" ] && echo "$port_mask" > "$L3_SYSFS/port_mask"
+	[ -w "$ETH_SYSFS/airoha_mcast_pse_port" ] && echo "$pse_port" > "$ETH_SYSFS/airoha_mcast_pse_port"
+	[ -w "$ETH_SYSFS/airoha_mcast_vlan_id" ] && echo "$vlan_id" > "$ETH_SYSFS/airoha_mcast_vlan_id"
+	echo "$backend" > "$L3_SYSFS/backend"
+
+	logger -t mcast_offload "backend=$backend port_mask=$port_mask pse_port=$pse_port vlan_id=$vlan_id"
+	for f in "$ETH_SYSFS/airoha_mcast_pse_port" "$ETH_SYSFS/airoha_mcast_vlan_id" "$L3_SYSFS/port_mask"; do
+		[ -r "$f" ] && found=1
+	done
+	[ "$found" -eq 1 ] || logger -t mcast_offload "airoha-eth tunables not present; rebuild firmware with 002 patch"
+}
+
+start_service() {
+	apply_backend
+}
+
+reload_service() {
+	apply_backend
+}
+
+service_triggers() {
+	procd_add_reload_trigger mcast_offload
+	procd_add_reload_trigger iptv
+	procd_add_reload_trigger omcproxy
+}

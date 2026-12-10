@@ -1,0 +1,236 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: luci-app-iptv\n"
+"PO-Revision-Date: 2026-12-07 22:50+0800\n"
+"Last-Translator: OpenWrt LuCI community\n"
+"Language: zh_Hans\n"
+"Language-Team: Chinese (Simplified)\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "Configure operator service and multicast VLANs. The default topology keeps every physical LAN port in br-lan."
+msgstr "配置运营商业务 VLAN 与组播 VLAN。默认拓扑不会改动 br-lan 中的任何物理 LAN 口。"
+
+msgid "Access topology"
+msgstr "接入拓扑"
+
+msgid "Select how IPTV reaches the set-top box or LAN clients."
+msgstr "选择 IPTV 送达机顶盒或 LAN 客户端的方式。"
+
+msgid "Upstream only (keeps all LAN ports in br-lan)"
+msgstr "纯上游接入（所有 LAN 口保留在 br-lan）"
+
+msgid "Routed set-top box port"
+msgstr "路由模式机顶盒端口"
+
+msgid "Layer 2 transparent bridge"
+msgstr "二层透明桥接"
+
+msgid "Optional. Required only for routed or transparent bridge topology. The selected port is moved out of br-lan."
+msgstr "可选。仅在路由或二层桥接拓扑下必填；所选端口会被移出 br-lan。"
+
+msgid "Do not bind a LAN port"
+msgstr "不绑定 LAN 口"
+
+msgid "Bind one LAN port to the operator IPTV VLAN. Applying the configuration removes the selected port from br-lan."
+msgstr "将一个 LAN 口绑定到运营商 IPTV VLAN。应用配置时会把所选端口移出 br-lan。"
+
+msgid "Carries DHCP, authentication, video on demand and, when no separate multicast VLAN is set, multicast traffic."
+msgstr "承载 DHCP、鉴权和点播；未设置独立组播 VLAN 时也承载组播流量。"
+
+msgid "Enable"
+msgstr "启用"
+
+msgid "Grant access to IPTV bridge configuration"
+msgstr "允许访问 IPTV 网桥配置"
+
+msgid "IPTV LAN port"
+msgstr "IPTV LAN 口"
+
+msgid "Leave the multicast VLAN empty when both services use the same VLAN."
+msgstr "两种业务共用同一 VLAN 时，请将组播 VLAN 留空。"
+
+msgid "Multicast VLAN"
+msgstr "组播 VLAN"
+
+msgid "Network device carrying the operator VLANs, normally pon0."
+msgstr "承载运营商 VLAN 的网络设备，通常为 pon0。"
+
+msgid "Optional. In separate multicast VLAN mode, IPv4 multicast flows downstream and IGMP is allowed upstream."
+msgstr "可选。使用独立组播 VLAN 时，IPv4 组播向机顶盒下行，并允许 IGMP 上行。"
+
+msgid "Service VLAN"
+msgstr "业务 VLAN"
+
+msgid "The selected port is dedicated to the set-top box."
+msgstr "所选端口将专用于机顶盒。"
+
+msgid "Uplink device"
+msgstr "上联设备"
+
+msgid "Use a Linux network device name containing at most 15 characters."
+msgstr "请输入不超过 15 个字符的 Linux 网络设备名称。"
+
+msgid "IGMP upstream VLAN"
+msgstr "IGMP 上行 VLAN"
+
+msgid "Optional. Leave empty to use the multicast VLAN, or the service VLAN when no separate multicast VLAN is configured."
+msgstr "可选。留空时使用组播 VLAN；未设置独立组播 VLAN 时使用业务 VLAN。"
+
+msgid "Same as multicast traffic"
+msgstr "与组播流量相同"
+
+msgid "IGMP query interval (seconds)"
+msgstr "IGMP 查询间隔（秒）"
+
+msgid "Downstream general query interval. The stock 125s with robustness 2 gives a ~260s membership lifetime, which can freeze IPTV after ~260s. 60s keeps membership alive."
+msgstr "下游普遍查询间隔。原厂默认 125 秒配合健壮系数 2 会产生约 260 秒的成员有效期，导致 IPTV 看约 260 秒后卡住；设为 60 秒可保持成员有效。"
+
+msgid "IGMP robustness"
+msgstr "IGMP 健壮性系数"
+
+msgid "Robustness variable. Membership lifetime is roughly query_interval * robustness."
+msgstr "健壮性系数。成员有效期约为查询间隔 × 健壮系数。"
+
+msgid "Fast leave"
+msgstr "快速离开"
+
+msgid "Drop a group immediately on leave instead of waiting for the membership timeout."
+msgstr "离开时立即退出组播组，不等待成员超时。"
+
+msgid "Allowed multicast source networks"
+msgstr "允许的组播源网段"
+
+msgid "Only relay multicast from these source networks (CIDR, e.g. 100.64.0.0/10). This is the omcproxy equivalent of igmpproxy altnet. If empty, all sources are accepted."
+msgstr "只转发来自这些源网段的组播（CIDR 格式，如 100.64.0.0/10），等价于 igmpproxy 的 altnet。留空则接受所有源。"
+
+msgid "Upstream IGMP version"
+msgstr "上游 IGMP 版本"
+
+msgid "Force the IGMP version on the upstream interface. 0 = kernel default (v3). Use v2 if the operator requires it."
+msgstr "在上游接口强制 IGMP 版本。0 = 内核默认（v3）；运营商要求时选 v2。"
+
+msgid "Auto (default)"
+msgstr "自动（默认）"
+
+msgid "IPTV DHCP client"
+msgstr "IPTV DHCP 客户端"
+
+msgid "Obtain an IPTV-internal address on the service VLAN. Some operators require this (with the STB MAC) before delivering multicast or allowing RTSP unicast access."
+msgstr "在业务 VLAN 上获取 IPTV 内网地址。部分运营商要求用机顶盒 MAC 完成此 DHCP，才会下发组播或允许 RTSP 单播访问。"
+
+msgid "STB MAC for DHCP"
+msgstr "DHCP 用机顶盒 MAC"
+
+msgid "Clone this MAC (the set-top box MAC) onto the service VLAN sub-interface and use it as DHCP client ID."
+msgstr "将此 MAC（机顶盒 MAC）克隆到业务 VLAN 子接口，并用作 DHCP 客户端标识。"
+
+msgid "Install default route from IPTV DHCP"
+msgstr "安装 IPTV DHCP 下发的默认路由"
+
+msgid "Off by default to keep IPTV routes isolated from the main WAN. Enable only if the gateway must route IPTV traffic."
+msgstr "默认关闭，使 IPTV 路由与主 WAN 隔离。仅在网关需要路由 IPTV 流量时开启。"
+
+msgid "Use DNS from IPTV DHCP"
+msgstr "使用 IPTV DHCP 下发的 DNS"
+
+msgid "Off by default to avoid overriding the main WAN DNS."
+msgstr "默认关闭，避免覆盖主 WAN 的 DNS。"
+
+msgid "1 - GDM1 (lan2/3/4)"
+msgstr "1 - GDM1（lan2/3/4）"
+
+msgid "9 - GDM4 (2.5G lan1)"
+msgstr "9 - GDM4（2.5G lan1）"
+
+msgid "Backend"
+msgstr "后端"
+
+msgid "Click \"Refresh status\" to read the current runtime state."
+msgstr "点击「刷新状态」读取当前运行状态。"
+
+msgid "Configure operator service and multicast VLANs. Manual configuration mode is active: this device uses hand-written network, firewall and omcproxy files. Saving this page runs iptv-apply, which rebuilds and reloads all three."
+msgstr "配置运营商业务 VLAN 与组播 VLAN。当前为手写配置模式：本机使用手写的 network、firewall 与 omcproxy 文件。保存本页会运行 iptv-apply，重建并重载这三个配置。"
+
+msgid "Diagnostics over SSH:"
+msgstr "通过 SSH 诊断："
+
+msgid "Egress port mask"
+msgstr "出口端口掩码"
+
+msgid "IGMPv2"
+msgstr "IGMPv2"
+
+msgid "IGMPv3"
+msgstr "IGMPv3"
+
+msgid "IPTV"
+msgstr "IPTV"
+
+msgid "IPTV runtime status"
+msgstr "IPTV 运行状态"
+
+msgid "IPTV status"
+msgstr "IPTV 状态"
+
+msgid "Leave empty to auto-detect: reads the IPTV plugin multicast VLAN, then the uplink VLAN device. Only set this to override. Use the multicast VLAN, not the service VLAN; if both are the same in your region, leave this empty. Shared by l2b and l3."
+msgstr "留空则自动检测：读取 IPTV 插件的组播 VLAN，其次是上联 VLAN 设备。仅在需要覆盖时才填写。请填组播 VLAN，不是业务 VLAN；如果你所在地区两者相同，请留空。l2b 与 l3 后端共用此值。"
+
+msgid "Multicast VLAN id (override)"
+msgstr "组播 VLAN ID（覆盖）"
+
+msgid "Multicast offload"
+msgstr "组播卸载"
+
+msgid "PORT_AG mask in decimal. 31 matches the upstream default."
+msgstr "PORT_AG 掩码（十进制）。31 与上游默认值一致。"
+
+msgid "PSE egress port"
+msgstr "PSE 出口端口"
+
+msgid "QDMA/PSE bank for the replicated multicast copies. 1 = GDM1 (lan2/3/4), 9 = GDM4 (2.5G lan1). Only one bank per FOE entry; test both on real hardware."
+msgstr "组播副本的 QDMA/PSE 通道。1 = GDM1（lan2/3/4），9 = GDM4（2.5G lan1）。每条 FOE 表项只能选一个通道，请在真机上分别测试。"
+
+msgid "Read failed: "
+msgstr "读取失败："
+
+msgid "Read-only page. Values are fetched only when you click Refresh status; this page never polls, never writes UCI and never runs iptv-apply."
+msgstr "只读页面。仅在点击「刷新状态」时读取一次；本页不会轮询、不会写入 UCI，也不会运行 iptv-apply。"
+
+msgid "Reading..."
+msgstr "读取中..."
+
+msgid "Refresh status"
+msgstr "刷新状态"
+
+msgid "Run over SSH: nft list ruleset | grep -E \"224\\.0\\.0\\.0/4|Allow-Multicast-UDP\""
+msgstr "通过 SSH 运行：nft list ruleset | grep -E \"224\\.0\\.0\\.0/4|Allow-Multicast-UDP\""
+
+msgid "Saving the IPTV page runs iptv-apply: it rebuilds network, firewall and omcproxy and reloads them. Hand-written configuration will be overwritten. Continue?"
+msgstr "保存 IPTV 页面会运行 iptv-apply：重建并重载 network、firewall 与 omcproxy，手写配置将被覆盖。是否继续？"
+
+msgid "Select the PPE backend that replicates IPTV multicast traffic. This page writes only mcast_offload; it never runs the IPTV bridge apply script."
+msgstr "选择复制 IPTV 组播流量的 PPE 后端。本页只写 mcast_offload，不会运行 IPTV 网桥应用脚本。"
+
+msgid "This is a multicast group (destination) address, not a source network. Enter a unicast source network such as 10.0.0.0/8, or leave the list empty to accept all sources."
+msgstr "这是组播组（目的）地址，不是源网段。请填写单播源网段（如 10.0.0.0/8），或留空以接受所有源。"
+
+msgid "l2b (default)"
+msgstr "l2b（默认）"
+
+msgid "l3 (experimental)"
+msgstr "l3（实验性）"
+
+msgid "off (software ipmr)"
+msgstr "关闭（软件 ipmr）"
+
+msgid "unavailable (debugfs node missing or ACL restricted)"
+msgstr "不可用（debugfs 节点缺失或 ACL 受限）"
+
+msgid "unavailable (no MFC entries or ACL restricted)"
+msgstr "不可用（无 MFC 表项或 ACL 受限）"
+
+msgid "unavailable (rpcd file/exec ACL restricts command execution)"
+msgstr "不可用（rpcd 文件/执行 ACL 限制命令执行）"
