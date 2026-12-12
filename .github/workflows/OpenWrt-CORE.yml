@@ -1,0 +1,880 @@
+name: OpenWrt-CORE
+
+on:
+  workflow_call:
+    inputs:
+      # ---------------- 必填 ----------------
+      OpenWrt_TARGET:
+        required: true
+        type: string
+        description: '平台标识，对应 Config/<TARGET>.txt'
+      OpenWrt_THEME:
+        required: true
+        type: string
+        description: '默认主题（argon / design 等）'
+      OpenWrt_NAME:
+        required: true
+        type: string
+        description: '默认主机名'
+      OpenWrt_URL:
+        required: true
+        type: string
+        description: '源码仓库地址'
+      OpenWrt_BRANCH:
+        required: true
+        type: string
+        description: '源码分支'
+      OpenWrt_PW:
+        required: true
+        type: string
+        description: '默认密码（仅发布说明展示）'
+      OpenWrt_IP:
+        required: true
+        type: string
+        description: '默认管理地址'
+      # ---------------- 选填 ----------------
+      OpenWrt_CONFIG:
+        required: false
+        type: string
+        default: ''
+        description: '自定义配置文件（相对仓库根路径），留空则用 Config/<TARGET>.txt'
+      OpenWrt_CACHE:
+        required: false
+        type: string
+        default: 'true'
+        description: "是否启用工具链缓存，'false' 表示关闭"
+      OpenWrt_OPENCLASH:
+        required: false
+        type: string
+        default: 'false'
+        description: "是否编译 luci-app-openclash，'true' 表示编译（默认关闭）"
+      OpenWrt_NIKKI:
+        required: false
+        type: string
+        default: 'false'
+        description: "是否编译 luci-app-nikki，'true' 表示编译（默认关闭）"
+
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  TZ: Asia/Shanghai
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # runner 只有一个盘，构建目录就放在工作区里
+  OPENWRT_DIR: ${{ github.workspace }}/openwrt
+
+  OpenWrt_TARGET: ${{ inputs.OpenWrt_TARGET }}
+  OpenWrt_THEME: ${{ inputs.OpenWrt_THEME }}
+  OpenWrt_NAME: ${{ inputs.OpenWrt_NAME }}
+  OpenWrt_URL: ${{ inputs.OpenWrt_URL }}
+  OpenWrt_BRANCH: ${{ inputs.OpenWrt_BRANCH }}
+  OpenWrt_PW: ${{ inputs.OpenWrt_PW }}
+  OpenWrt_IP: ${{ inputs.OpenWrt_IP }}
+  OpenWrt_CONFIG: ${{ inputs.OpenWrt_CONFIG }}
+  OpenWrt_CACHE: ${{ inputs.OpenWrt_CACHE }}
+  OpenWrt_OPENCLASH: ${{ inputs.OpenWrt_OPENCLASH }}
+  OpenWrt_NIKKI: ${{ inputs.OpenWrt_NIKKI }}
+
+jobs:
+  openwrt_core:
+    name: Build ${{ inputs.OpenWrt_TARGET }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    # 显式声明，避免依赖仓库默认 token 权限导致 release 发布/缓存备份 403。
+    permissions:
+      actions: write
+      contents: write
+    outputs:
+      cache_prefix: ${{ steps.cache_key.outputs.prefix }}
+      cache_key: ${{ steps.cache_key.outputs.key }}
+
+    steps:
+      # =======================================================================
+      # 1. 拉取 CI 仓库（Config / Scripts）
+      # =======================================================================
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      # =======================================================================
+      # 2. 释放磁盘 + Swap + 安装依赖
+      # =======================================================================
+      - name: Initialization Environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          echo "::group::清理预装大体积软件"
+          # 保留 /opt/hostedtoolcache：runner 的 Go 在这里，构建主机优化要用
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /usr/lib/jvm \
+            /usr/share/swift /usr/local/.ghcup /opt/google/chrome \
+            /usr/local/share/chromium /usr/share/gradle || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          echo "::endgroup::"
+
+          echo "::group::配置 16G Swap"
+          sudo swapoff -a || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 16G /swapfile \
+            || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile >/dev/null
+          sudo swapon /swapfile
+          free -h
+          echo "::endgroup::"
+
+          echo "::group::安装依赖"
+          sudo apt-get -yqq purge firefox
+          sudo apt-get -yqq update
+          sudo apt-get -yqq full-upgrade
+          sudo apt-get -yqq autoremove --purge
+          sudo apt-get -yqq autoclean
+          sudo apt-get -yqq clean
+
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential bzip2 ca-certificates ccache clang \
+            cmake cpio curl device-tree-compiler dos2unix file flex \
+            g++-multilib gawk gcc-multilib genisoimage gettext git jq \
+            libbpf-dev libclang-dev libdw-dev libelf-dev libncurses-dev libssl-dev lld \
+            llvm ninja-build patch perl pkgconf python3 python3-cryptography \
+            python3-dev python3-packaging python3-pyelftools python3-setuptools qemu-utils rsync swig \
+            unzip wget xz-utils zlib1g-dev zstd
+
+
+          sudo timedatectl set-timezone "$TZ"
+          echo "::endgroup::"
+
+          echo "工具链版本："
+          gcc --version | head -n1 || true
+          make --version | head -n1 || true
+          echo "磁盘（只有一个盘：系统盘 = 构建盘）："
+          df -hT /
+          echo "CPU 核数: $(nproc)"
+
+      # =======================================================================
+      # 3. 生成日期 / 源码名 / 设备名等变量
+      # =======================================================================
+      - name: Initialization Values
+        run: |
+          # 源码名：取 URL 最后一段并去掉 .git
+          OpenWrt_SOURCE="$(basename "$OpenWrt_URL")"
+          OpenWrt_SOURCE="${OpenWrt_SOURCE%.git}"
+
+          # 配置文件：优先用调用方传入的 OpenWrt_CONFIG
+          CONF="${OpenWrt_CONFIG:-Config/$OpenWrt_TARGET.txt}"
+          CONF_ABS="$GITHUB_WORKSPACE/$CONF"
+
+          # 设备名：取配置首行注释（# 后面的内容）
+          if [ -s "$CONF_ABS" ]; then
+            OpenWrt_TYPE="$(sed -n '1{s/^#[[:space:]]*//;s/\r$//;p;q}' "$CONF_ABS")"
+          else
+            OpenWrt_TYPE="$OpenWrt_TARGET"
+          fi
+
+          # 时间：固定东八区，避免 runner 默认 UTC 造成发布标签错位
+          OpenWrt_DATE="$(TZ=UTC-8 date +'%y.%m.%d_%H.%M.%S')"
+
+          {
+            echo "OpenWrt_SOURCE=$OpenWrt_SOURCE"
+            echo "OpenWrt_TARGET=$OpenWrt_TARGET"
+            echo "OpenWrt_DATE=$OpenWrt_DATE"
+            echo "OpenWrt_TYPE=$OpenWrt_TYPE"
+            echo "OpenWrt_CONFIG_FILE=$CONF"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 平台 | \`$OpenWrt_TARGET\` |"
+            echo "| 设备 | \`$OpenWrt_TYPE\` |"
+            echo "| 配置 | \`$CONF\` |"
+            echo "| 源码 | $OpenWrt_URL ($OpenWrt_BRANCH) |"
+            echo "| 时间 | $OpenWrt_DATE |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # =======================================================================
+      # 4. 脚本自检（统一换行符 + 语法检查）
+      # =======================================================================
+      - name: Check Scripts
+        run: |
+          for dir in "$GITHUB_WORKSPACE/Scripts" "$GITHUB_WORKSPACE/.github/scripts"; do
+            [ -d "$dir" ] || continue
+            cd "$dir"
+            chmod +x ./*.sh 2>/dev/null || true
+            if command -v dos2unix >/dev/null 2>&1; then
+              dos2unix ./*.sh >/dev/null 2>&1 || true
+            fi
+            for f in ./*.sh; do
+              bash -n "$f" || echo "::warning::$f 语法检查未通过（仍会继续执行）"
+            done
+          done
+
+      # =======================================================================
+      # 5. 克隆源码
+      # =======================================================================
+      - name: Clone OpenWrt Code
+        run: |
+          git clone --depth=1 --single-branch --branch "$OpenWrt_BRANCH" "$OpenWrt_URL" "$OPENWRT_DIR"
+          cd "$OPENWRT_DIR"
+
+          # GitHub runner 访问国内镜像通常很慢甚至超时，移除后走上游官方源
+          MIRRORS="./scripts/projectsmirrors.json"
+          if [ -f "$MIRRORS" ]; then
+            sed -i '/\.cn\//d; /tencent/d; /aliyun/d' "$MIRRORS" || true
+            echo "已移除源码内的国内下载镜像"
+          fi
+
+          # 发布用的「提交」信息一律取自源码仓库（OpenWrt_URL），不是本 CI 仓库
+          COMMIT_FULL="$(git rev-parse HEAD)"
+          COMMIT_SHORT="$(git rev-parse --short HEAD)"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+          # 源码提交的可点击链接（去掉 URL 末尾的 .git）
+          COMMIT_URL="${OpenWrt_URL%.git}/commit/${COMMIT_FULL}"
+
+          {
+            echo "OpenWrt_COMMIT=$COMMIT_SHORT"
+            echo "OpenWrt_COMMIT_FULL=$COMMIT_FULL"
+            echo "OpenWrt_COMMIT_MSG=$COMMIT_MSG"
+            echo "OpenWrt_COMMIT_URL=$COMMIT_URL"
+          } >> "$GITHUB_ENV"
+
+          git log -1 --format='源码提交: %h %s'
+          echo "源码提交链接: $COMMIT_URL"
+          df -hT "$PWD"
+
+      # =======================================================================
+      # 6. 应用平台补丁
+      #     Patches/<平台>/ 下所有 *.sh / *.patch / *.diff 按文件名排序。
+      #     *.sh：直接 bash 执行（按内容查找替换，不依赖行号，源码漂移也不影响）。
+      #     *.patch / *.diff：兼容 git diff 和 git format-patch，
+      #     优先 git apply（支持二进制、文件重命名等 git 扩展），
+      #     失败时回退 patch -p1（兼容普通 unified diff）。
+      # =======================================================================
+      - name: Apply Platform Patches
+        run: |
+          cd "$OPENWRT_DIR"
+          PATCH_DIR="$GITHUB_WORKSPACE/Patches/$OpenWrt_TARGET"
+          if [ ! -d "$PATCH_DIR" ]; then
+            echo "平台 $OpenWrt_TARGET 无补丁目录，跳过"
+            exit 0
+          fi
+          if ! find "$PATCH_DIR" -type f \( -name '*.sh' -o -name '*.patch' -o -name '*.diff' \) -print -quit | grep -q .; then
+            echo "平台 $OpenWrt_TARGET 补丁目录为空，跳过"
+            exit 0
+          fi
+          PATCH_COUNT=0
+          while IFS= read -r -d '' p; do
+            echo "应用补丁: ${p#"$GITHUB_WORKSPACE"/}"
+            case "$p" in
+              *.sh)
+                if bash "$p"; then
+                  echo "  已用 bash 执行脚本"
+                else
+                  echo "::error::脚本补丁执行失败: $p"
+                  exit 1
+                fi
+                ;;
+              *)
+                if ! grep -qE '^(diff --git |--- |@@ |Index: )' "$p"; then
+                  echo "  无 diff 内容，跳过"
+                  continue
+                fi
+                if git apply "$p"; then
+                  echo "  已用 git apply 应用"
+                elif patch -p1 --batch --no-backup-if-mismatch < "$p"; then
+                  echo "  已用 patch -p1 应用"
+                else
+                  echo "::error::补丁应用失败: $p"
+                  exit 1
+                fi
+                ;;
+            esac
+            PATCH_COUNT=$((PATCH_COUNT + 1))
+          done < <(find "$PATCH_DIR" -type f \( -name '*.sh' -o -name '*.patch' -o -name '*.diff' \) -print0 | sort -z)
+          echo "共应用 $PATCH_COUNT 个补丁"
+
+      # =======================================================================
+      # 7. Feeds 更新 + 自定义脚本
+      #     Settings.sh 必须在 feeds install 之前跑（它改的是 feeds 里的默认主题）
+      # =======================================================================
+      - name: Update Feeds & Custom Scripts
+        run: |
+          cd "$OPENWRT_DIR"
+          ./scripts/feeds update -a
+
+          "$GITHUB_WORKSPACE/Scripts/Settings.sh"
+
+          cd ./package
+          "$GITHUB_WORKSPACE/Scripts/Plugins.sh"
+          cd ..
+
+          ./scripts/feeds install -a
+
+      # =======================================================================
+      # 8. 生成 .config
+      #     每个平台只需要一个文件：Config/<TARGET>.txt
+      #     首行写 `#设备名`（发布说明用）
+      #     写 `#!DEFCONFIG=configs/xxx.config` → 先加载源码自带完整配置
+      #     文件其余内容作为额外配置追加到末尾（后写覆盖先写）
+      #     defconfig 前接构建主机优化（Go bootstrap / 关 host PGO / 统一 BPF LLVM）
+      #     defconfig 后 make clean，清掉旧产物，保证缓存工具链干净复用
+      # =======================================================================
+      - name: Prepare Config
+        run: |
+          cd "$OPENWRT_DIR"
+          rm -rf ./tmp ./.config ./.config.old
+
+          CFG="$GITHUB_WORKSPACE/$OpenWrt_CONFIG_FILE"
+          if [ ! -s "$CFG" ]; then
+            echo "::error::找不到配置文件: $CFG"
+            exit 1
+          fi
+
+          DEFCONFIG="$(sed -n 's/^#!DEFCONFIG=[[:space:]]*//p' "$CFG" | head -n1 | tr -d '\r' | sed 's/[[:space:]]*$//')"
+
+          # 防呆：DEFCONFIG 行少了 "#!" 前缀会被原样追加进 .config，
+          # 导致平台识别错乱（例如落到默认的 mediatek 而不是 airoha）
+          if grep -q '^DEFCONFIG=' "$CFG"; then
+            echo "::error::配置文件里的 DEFCONFIG 必须写成 #!DEFCONFIG=（少了 #! 前缀）: $CFG"
+            exit 1
+          fi
+
+          if [ -n "$DEFCONFIG" ]; then
+            if [ ! -s "$DEFCONFIG" ]; then
+              echo "::error::需要源码自带配置 $DEFCONFIG，但源码里不存在"
+              exit 1
+            fi
+            echo "使用源码自带配置: $DEFCONFIG"
+            cat "$DEFCONFIG" > .config
+          else
+            echo "使用 CI 仓库配置: $OpenWrt_CONFIG_FILE"
+            : > .config
+          fi
+
+          # 配置文件其余内容 = 该平台的额外配置
+          echo "追加额外配置: $OpenWrt_CONFIG_FILE"
+          grep -v '^#!DEFCONFIG=' "$CFG" >> .config || true
+
+          # OpenClash 运行时开关：写在配置文件之后，覆盖同名项（后写覆盖先写）
+          if [ "$OpenWrt_OPENCLASH" = "true" ]; then
+            echo "CONFIG_PACKAGE_luci-app-openclash=y" >> .config
+            echo "[OpenClash] 本次构建：启用"
+          else
+            echo "CONFIG_PACKAGE_luci-app-openclash=n" >> .config
+            echo "[OpenClash] 本次构建：关闭"
+          fi
+
+          # Nikki 运行时开关：三个子包由 Plugins.sh 克隆到 package/，这里只控制是否选中
+          if [ "$OpenWrt_NIKKI" = "true" ]; then
+            echo "CONFIG_PACKAGE_luci-app-nikki=y" >> .config
+            echo "[Nikki] 本次构建：启用"
+          else
+            echo "CONFIG_PACKAGE_luci-app-nikki=n" >> .config
+            echo "[Nikki] 本次构建：关闭"
+          fi
+
+          # 用 runner 现成的 Go/LLVM 搭建 host 工具链（Go bootstrap、关 host Python PGO、统一 BPF LLVM）
+          # 纯优化步骤：不同源码树结构有差异，失败只告警，绝不阻断构建（通用平台关键）
+          if command -v go >/dev/null 2>&1 && command -v llvm-config >/dev/null 2>&1; then
+            "$GITHUB_WORKSPACE/.github/scripts/prepare-build-host.sh" \
+              || echo "::warning::构建主机优化未生效（继续用源码默认 host 工具链）"
+          else
+            echo "::warning::go 或 llvm-config 不可用，跳过构建主机优化"
+          fi
+
+          make defconfig
+
+          # 提前启用 ccache：让紧随其后的 tools/install 顺带编好 ccache。
+          # 若拖到编译阶段才写 CONFIG_CCACHE，tools 已编完，只能单独补装
+          # tools/ccache/install，高并发下容易因 xxhash/cmake 依赖竞态失败。
+          # 无条件写入：新树 Kconfig 已无 config CCACHE 符号，但 rules.mk 直接读变量。
+          sed -i '/^CONFIG_CCACHE=/d; /^# CONFIG_CCACHE is not set$/d' .config
+          printf 'CONFIG_CCACHE=y\n' >> .config
+          echo "已在 defconfig 后启用 CONFIG_CCACHE=y（tools/install 会一并编 ccache）"
+
+          make clean -j"$(nproc)"
+
+          if ! grep -q '^CONFIG_TARGET_BOARD=' .config; then
+            echo "::error::.config 里没有目标平台（缺少 CONFIG_TARGET_*），请检查 $OpenWrt_CONFIG_FILE"
+            exit 1
+          fi
+
+          echo "---- 目标平台 ----"
+          grep -E '^CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)=' .config || true
+          # 兼容老版 CONFIG_TARGET_PROFILE="DEVICE_*" 与新版 CONFIG_TARGET_DEVICE_*_DEVICE_*=y
+          PROFILE_COUNT="$(grep -c '^CONFIG_TARGET_PROFILE="DEVICE_' .config || true)"
+          DEVICE_COUNT="$(grep -c '^CONFIG_TARGET_DEVICE_.*_DEVICE_.*=y' .config || true)"
+          echo "已选机型数量: $(( PROFILE_COUNT + DEVICE_COUNT ))"
+
+          # 提示：rust 会编译整套 LLVM 工具链，慢且极占空间
+          if grep -q '^CONFIG_PACKAGE_rust=y' .config; then
+            echo "::warning::.config 启用了 rust（体积/耗时都很大），检查是否被 passwall 等组件带进来的"
+            grep -E '^CONFIG_PACKAGE_(rust|shadowsocks-rust|luci-app-passwall)' .config || true
+          fi
+
+          echo "---- 最终 .config ----"
+          cat .config
+
+      # =======================================================================
+      # 9. 准备 Rust 工具链
+      #     RTL9617C 的 pon-control 含 Rust OMCI，Makefile 直接调 runner 的 cargo
+      #     交叉编译；target triple 由 rust-values.mk 推导，不再写死架构。
+      # =======================================================================
+      - name: Prepare Rust Toolchain
+        run: |
+          cd "$OPENWRT_DIR"
+          "$GITHUB_WORKSPACE/.github/scripts/prepare-rust.sh"
+
+      # =======================================================================
+      # 10. 整体缓存 Key（平台标识 + 源码提交号，前缀回退可命中上一代）
+      # =======================================================================
+      - name: Build Cache Key
+        id: cache_key
+        if: inputs.OpenWrt_CACHE != 'false'
+        run: |
+          cd "$OPENWRT_DIR"
+          S="$GITHUB_WORKSPACE/.github/scripts/build-cache.sh"
+          dos2unix "$S" >/dev/null 2>&1 || true
+          # 缓存前缀直接用平台标识，各平台独立成线，不会互相回退命中。
+          export CACHE_TARGET="$OpenWrt_TARGET"
+
+          bash "$S" key "$OPENWRT_DIR"
+          # dl 缓存按「年+周」分版，每周一条，避免每轮存新副本刷爆配额
+          echo "week=$(date +%Y%W)" >> "$GITHUB_OUTPUT"
+
+      # =======================================================================
+      # 11. 恢复整体缓存（第一优先：actions/cache）
+      #     ⚠ 只缓存 host*/tool*/.ccache，不含 target-*（固件包每轮都要重编）
+      # =======================================================================
+      - name: Restore Build Cache (actions/cache)
+        id: cache_restore
+        if: inputs.OpenWrt_CACHE != 'false'
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/staging_dir/host*
+            openwrt/staging_dir/tool*
+          key: ${{ steps.cache_key.outputs.key }}
+          # 精确 key 未命中时回退到同平台上一代缓存（前缀匹配），
+          # Prepare Restored Cache 会按精确与否决定是否清 compile 戳。
+          restore-keys: ${{ steps.cache_key.outputs.prefix }}-
+
+      # =======================================================================
+      # 12. 恢复整体缓存（第二优先：Release 备份，精确匹配当前 Key）
+      # =======================================================================
+      - name: Restore Build Cache (Release backup)
+        id: release_restore
+        if: inputs.OpenWrt_CACHE != 'false' && steps.cache_restore.outputs.cache-matched-key == ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd "$OPENWRT_DIR"
+          S="$GITHUB_WORKSPACE/.github/scripts/build-cache.sh"
+          KEY="${{ steps.cache_key.outputs.key }}"
+          ASSET="${KEY}.tzst"
+
+          if ! gh release view toolchain-cache --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+            echo "toolchain-cache Release 不存在（首次运行属正常）"
+            exit 0
+          fi
+
+          if gh release view toolchain-cache --repo "$GITHUB_REPOSITORY" --json assets \
+            -q '.assets[].name' 2>/dev/null | grep -qx "$ASSET"; then
+            echo "从 Release 下载缓存: $ASSET"
+            gh release download toolchain-cache --repo "$GITHUB_REPOSITORY" -p "$ASSET" -D .
+            if [ -s "$ASSET" ] && bash "$S" unpack "$OPENWRT_DIR" "./$ASSET"; then
+              rm -f "$ASSET"
+              echo "restored=true" >> "$GITHUB_OUTPUT"
+              echo "restored_key=$KEY" >> "$GITHUB_OUTPUT"
+              echo "Release 缓存恢复成功"
+            else
+              rm -f "$ASSET"
+              echo "restored=false" >> "$GITHUB_OUTPUT"
+              echo "解压失败：$ASSET"
+            fi
+          else
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+            echo "Release 中没有当前缓存: $ASSET"
+          fi
+
+      # =======================================================================
+      # 13. 下载软件包 + dl 缓存（dl 按 平台+分支+周号 复用，省去每轮重新下载）
+      # =======================================================================
+      # 恢复 dl 缓存
+      - name: Restore dl cache
+        id: dl_restore
+        if: inputs.OpenWrt_CACHE != 'false'
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: openwrt/dl
+          key: dl-${{ inputs.OpenWrt_TARGET }}-${{ inputs.OpenWrt_BRANCH }}-${{ steps.cache_key.outputs.week }}
+          restore-keys: dl-${{ inputs.OpenWrt_TARGET }}-${{ inputs.OpenWrt_BRANCH }}-
+
+      # 下载软件包（在编译前，尽早暴露源码包 404 / 校验失败）
+      - name: Download Packages
+        run: |
+          cd "$OPENWRT_DIR"
+          for i in 1 2 3; do
+            make download -j"$(nproc)" && break
+            echo "::warning::第 $i 次下载失败，重试"
+            sleep 5
+          done || make download -j1 V=s \
+            || echo "::warning::部分源码包下载失败，编译阶段会再次尝试"
+          echo "清理小于 1KB 的无效下载文件："
+          find dl -type f -size -1024c -print -delete 2>/dev/null || true
+          du -sh dl 2>/dev/null || true
+          # 工具链三大件强校验，缺了直接失败（早暴露，别等解压时才发现）
+          MISS=""
+          for pat in "musl-*.tar.gz" "gcc-*" "binutils-*"; do
+            ls dl/$pat >/dev/null 2>&1 || MISS="$MISS $pat"
+          done
+          [ -z "$MISS" ] || { echo "::warning::工具链源码缺失:$MISS（缓存命中时属正常，dl 非必需）"; }
+
+      # 保存 dl 缓存（仅在未命中时存，按周号一条）
+      - name: Save dl cache
+        if: inputs.OpenWrt_CACHE != 'false' && steps.dl_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: openwrt/dl
+          key: dl-${{ inputs.OpenWrt_TARGET }}-${{ inputs.OpenWrt_BRANCH }}-${{ steps.cache_key.outputs.week }}
+
+      # =======================================================================
+      # 14. 缓存恢复后处理（让 make 认账）
+      #     ★ 核心：还原 build_dir host 戳，否则 installed 戳在、built 戳没，
+      #     make 会重跑整条链，golang/rust 又自举一遍（+20~40 分钟）。
+      # =======================================================================
+      - name: Prepare Restored Build Cache
+        id: cache_prepare
+        if: >-
+          inputs.OpenWrt_CACHE != 'false'
+          && (steps.cache_restore.outputs.cache-matched-key != ''
+              || steps.release_restore.outputs.restored == 'true')
+        run: |
+          cd "$OPENWRT_DIR"
+          S="$GITHUB_WORKSPACE/.github/scripts/build-cache.sh"
+          MATCHED="${{ steps.cache_restore.outputs.cache-matched-key }}"
+          CURRENT="${{ steps.cache_key.outputs.key }}"
+          RESTORED_KEY="${{ steps.release_restore.outputs.restored_key }}"
+          # 只有精确命中才等于「这份缓存就是当前提交编出来的」
+          if [ "$MATCHED" = "$CURRENT" ] || { [ -n "$RESTORED_KEY" ] && [ "$RESTORED_KEY" = "$CURRENT" ]; }; then
+            export CACHE_EXACT=true
+          else
+            export CACHE_EXACT=false
+          fi
+          echo "恢复来源: actions=${MATCHED:-none} / release=${RESTORED_KEY:-none} / exact=$CACHE_EXACT"
+          bash "$S" prepare "$OPENWRT_DIR"
+
+      # =======================================================================
+      # 15. 缓存决策摘要（明确说明为何命中/重编）
+      # =======================================================================
+      - name: Cache Decision
+        run: |
+          HIT='${{ steps.cache_restore.outputs.cache-hit }}'
+          MATCHED='${{ steps.cache_restore.outputs.cache-matched-key }}'
+          REL='${{ steps.release_restore.outputs.restored }}'
+          KEY='${{ steps.cache_key.outputs.key }}'
+          if [ -z "$MATCHED" ] && [ "$REL" != "true" ]; then
+            DECISION="两条通道都没命中，冷编译（本轮存两处）"
+          elif [ "$MATCHED" = "$KEY" ]; then
+            DECISION="actions/cache 精确命中，工具链一步没编"
+          elif [ -n "$MATCHED" ]; then
+            DECISION="actions/cache 前缀回退命中上一代（$MATCHED），host 戳已还原"
+          else
+            DECISION="Release 备份恢复（$REL），host 戳已还原"
+          fi
+          echo "### 构建缓存" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 决定：$DECISION" >> "$GITHUB_STEP_SUMMARY"
+          echo "- key：$KEY" >> "$GITHUB_STEP_SUMMARY"
+          echo "缓存决策：$DECISION"
+
+      # =======================================================================
+      # 16. 按需编译工具链（仅在未命中时）
+      #     ⚠ 绝不要用 sed 改根 Makefile 的 stamp-compile 依赖——那会破坏 make
+      #     依赖图，导致每轮都重编 tools/toolchain（实测 +26 分钟）。
+      # =======================================================================
+      - name: Build Toolchain
+        id: toolchain
+        if: >-
+          steps.cache_restore.outputs.cache-matched-key == ''
+          && steps.release_restore.outputs.restored != 'true'
+        run: |
+          cd "$OPENWRT_DIR"
+          echo "无可用缓存，开始编译 tools + toolchain（约 30~40 分钟）"
+          make tools/install -j"$(nproc)" || make tools/install -j1 V=s
+          make toolchain/install -j"$(nproc)" || make toolchain/install -j1 V=s
+          mkdir -p tmp && echo "1" > tmp/.build
+          echo "need_save=true" >> "$GITHUB_OUTPUT"
+
+      # =======================================================================
+      # 17. 冻结 host 戳 + 工具链一编完就存一份早期缓存
+      #     ★ 不让 350 分钟超时把编好的工具链白白吞掉；
+      #     -early 后缀避免同 key 只能存一次的冲突。
+      # =======================================================================
+      - name: Freeze host stamps & Save early cache
+        id: save_early
+        if: >-
+          inputs.OpenWrt_CACHE != 'false'
+          && steps.toolchain.outcome == 'success'
+        run: |
+          cd "$OPENWRT_DIR"
+          S="$GITHUB_WORKSPACE/.github/scripts/build-cache.sh"
+          bash "$S" freeze "$OPENWRT_DIR"
+          echo "need_full_save=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save early cache (actions/cache)
+        if: inputs.OpenWrt_CACHE != 'false' && steps.save_early.outputs.need_full_save == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/staging_dir/host*
+            openwrt/staging_dir/tool*
+          key: ${{ steps.cache_key.outputs.key }}-early
+
+      # =======================================================================
+      # 18. 编译固件
+      # =======================================================================
+      - name: Compile Firmware
+        id: compile
+        run: |
+          cd "$OPENWRT_DIR"
+          # 显式启用 ccache：让 target 包编译对象跨构建复用（工具链此时已就绪）
+          "$GITHUB_WORKSPACE/.github/scripts/setup-ccache.sh" "$OPENWRT_DIR"
+          # 并发按可用内存算（每个 cc1 约 1.5~2G），避免 -j$(nproc) 在高核低内存 runner 上 OOM
+          JOBS=$(awk -v p="$(nproc)" '/^MemAvailable:/{m=int($2/2097152)+1} END{print m<p?m:p}' /proc/meminfo)
+          JOBS=$(( JOBS < 1 ? 1 : JOBS ))
+          echo "并行度: $JOBS (nproc=$(nproc))"
+          mkdir -p "$GITHUB_WORKSPACE/build-reports"
+
+          LOG="$GITHUB_WORKSPACE/build-reports/build.log"
+          : > "$LOG"
+          set -o pipefail
+          if make -j"$JOBS" BUILD_TIME_LOG="$GITHUB_WORKSPACE/build-reports/parallel.tsv" 2>&1 | tee "$LOG"; then
+            echo "多线程编译成功"
+          else
+            # subdir.mk 会把真错误折叠成 `ERROR: <子目录> failed to build.`，
+            # 从中取出子目录单独 V=s 重跑（几秒取真错误），避免全树 -j1 重试烧几十分钟。
+            FAILED_SUB=$(grep -oE 'ERROR: [^ ]+ failed to build' "$LOG" | tail -1 \
+              | sed 's/^ERROR: //; s/ failed to build$//' || true)
+            case "$FAILED_SUB" in
+              target/linux) VERBOSE_TARGET="target/linux/install" ;;
+              package/*)    VERBOSE_TARGET="$FAILED_SUB/compile" ;;
+              *)            VERBOSE_TARGET="" ;;
+            esac
+            if [ -n "$VERBOSE_TARGET" ]; then
+              echo "::group::单独重跑 $VERBOSE_TARGET（V=s 取真错误）"
+              make -j1 V=s "$VERBOSE_TARGET" 2>&1 | tee -a "$LOG" || true
+              tail -60 "$LOG"
+              echo "::endgroup::"
+            else
+              echo "::warning::未定位失败子目录，全树 -j1 重试"
+              make -j1 V=s BUILD_TIME_LOG="$GITHUB_WORKSPACE/build-reports/serial.tsv" 2>&1 | tee -a "$LOG"
+            fi
+            echo "::error::编译失败，真实错误见上方 ::group 或 build.log"
+            exit 1
+          fi
+
+          echo "======================="
+          df -hT /
+          du -sh bin/
+          echo "======================="
+
+      # =======================================================================
+      # 19. 保存正式缓存（编译之后：.ccache 已含本轮 target 包编译对象）
+      #     ★ 这是二次编译加速的关键——早于编译保存的话 .ccache 是空的。
+      # =======================================================================
+      - name: Save Build Cache (actions/cache)
+        if: >-
+          inputs.OpenWrt_CACHE != 'false'
+          && steps.compile.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/staging_dir/host*
+            openwrt/staging_dir/tool*
+          key: ${{ steps.cache_key.outputs.key }}
+
+      - name: Save Build Cache (Release backup)
+        if: >-
+          inputs.OpenWrt_CACHE != 'false'
+          && steps.compile.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd "$OPENWRT_DIR"
+          S="$GITHUB_WORKSPACE/.github/scripts/build-cache.sh"
+          KEY="${{ steps.cache_key.outputs.key }}"
+          PREFIX="${{ steps.cache_key.outputs.prefix }}"
+
+          bash "$S" pack "$OPENWRT_DIR" "${OPENWRT_DIR}/${KEY}.tzst" || exit 0
+
+          if ! gh release view toolchain-cache --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create toolchain-cache --repo "$GITHUB_REPOSITORY" \
+              --title "Toolchain Cache" \
+              --notes "整体构建缓存（staging_dir/host* + tool* + .ccache）的长期备份，请勿手动删除" \
+              --latest=false
+          fi
+
+          # 删掉同平台旧 key 的备份，避免 Release 无限增长（-early 不备份）
+          OLD_ASSETS="$(gh release view toolchain-cache --repo "$GITHUB_REPOSITORY" --json assets \
+            -q '.assets[].name' 2>/dev/null | grep "^${PREFIX}-" || true)"
+          for old in $OLD_ASSETS; do
+            echo "删除旧缓存备份: $old"
+            gh release delete-asset toolchain-cache "$old" --repo "$GITHUB_REPOSITORY" -y || true
+          done
+
+          gh release upload toolchain-cache "${KEY}.tzst" --repo "$GITHUB_REPOSITORY" --clobber
+          rm -f "${KEY}.tzst"
+          echo "缓存已备份到 Release: $KEY.tzst"
+
+      # =======================================================================
+      # 20. 构建报告（失败时照样收集，方便定位耗时和工具链问题）
+      # =======================================================================
+      - name: Collect Build Reports
+        if: always()
+        continue-on-error: true
+        run: |
+          cd "$OPENWRT_DIR"
+          "$GITHUB_WORKSPACE/.github/scripts/collect-build-reports.sh"
+          REPORT_DIR="$GITHUB_WORKSPACE/build-reports" \
+            bash "$GITHUB_WORKSPACE/.github/scripts/build-cache.sh" status "$OPENWRT_DIR" || true
+
+      - name: Upload Build Reports
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-reports-${{ env.OpenWrt_TARGET }}-${{ github.run_attempt }}
+          path: build-reports/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # =======================================================================
+      # 21. 整理产物
+      # =======================================================================
+      - name: Package Firmware
+        id: package
+        run: |
+          cd "$OPENWRT_DIR"
+          UPLOAD="$GITHUB_WORKSPACE/upload"
+          rm -rf "$UPLOAD" && mkdir -p "$UPLOAD"
+
+          # 去掉不需要发布的 json / buildinfo / 各级 packages 目录
+          rm -rf bin/targets/*/*/packages 2>/dev/null || true
+          find bin/targets -type f \
+            ! -name '*.json' ! -name '*.buildinfo' \
+            -exec cp -f {} "$UPLOAD/" \;
+
+          cp .config "$UPLOAD/Config_${OpenWrt_TARGET}_${OpenWrt_SOURCE}_${OpenWrt_DATE}.txt"
+
+          ( cd "$UPLOAD" && find . -maxdepth 1 -type f ! -name 'sha256sums.txt' -printf '%P\0' \
+              | sort -z | xargs -0 -r sha256sum > sha256sums.txt )
+
+          echo "status=success" >> "$GITHUB_OUTPUT"
+          find "$UPLOAD" -maxdepth 1 -type f -printf '%10s  %f\n' | sort -n | tail -n 30
+          du -sh "$UPLOAD"
+
+      # =======================================================================
+      # 22. 上传 Artifact（临时保留，方便下载 bin 全量目录）
+      # =======================================================================
+      - name: Upload Artifact
+        if: steps.package.outputs.status == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: OpenWrt_${{ env.OpenWrt_TARGET }}_${{ env.OpenWrt_DATE }}
+          path: upload
+          retention-days: 7
+          if-no-files-found: warn
+
+      # =======================================================================
+      # 23. 发布 Release
+      # =======================================================================
+      - name: Release Firmware
+        if: steps.package.outputs.status == 'success'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.OpenWrt_TARGET }}_${{ env.OpenWrt_SOURCE }}_${{ env.OpenWrt_DATE }}
+          name: ${{ env.OpenWrt_TYPE }} · ${{ env.OpenWrt_DATE }}
+          files: upload/*
+          fail_on_unmatched_files: false
+          body: |
+            | 项目 | 详情 |
+            | --- | --- |
+            | 源码 | [${{ env.OpenWrt_SOURCE }}（${{ env.OpenWrt_BRANCH }}）](${{ env.OpenWrt_URL }}) |
+            | 提交 | [`${{ env.OpenWrt_COMMIT }}`](${{ env.OpenWrt_COMMIT_URL }}) — ${{ env.OpenWrt_COMMIT_MSG }} |
+            | 平台 | `${{ env.OpenWrt_TARGET }}` |
+            | 设备 | ${{ env.OpenWrt_TYPE }} |
+            | 密码 | ${{ env.OpenWrt_PW }} |
+            | 地址 | ${{ env.OpenWrt_IP }} |
+            | OpenClash | ${{ env.OpenWrt_OPENCLASH == 'true' && '已编译' || '未编译' }} |
+            | Nikki | ${{ env.OpenWrt_NIKKI == 'true' && '已编译' || '未编译' }} |
+            | 时间 | ${{ env.OpenWrt_DATE }}（Asia/Shanghai） |
+
+            > 发布信息中的「提交」来自默认源码仓库 `${{ env.OpenWrt_URL }}`，非本 CI 仓库。
+            > 刷机前请确认机型与分区，谨慎操作。
+
+      # =======================================================================
+      # 24. 清理旧 Release / tags 和 工作流运行记录
+      #     按平台前缀分组，每组只保留最近 2 个；删 Release 时
+      #     顺便删掉生成它的那条 workflow run（按 tag 构建时间关联）。
+      #     toolchain-cache 无平台前缀，不参与清理。
+      # =======================================================================
+      - name: Prune old releases and workflow runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: bash .github/scripts/prune-releases-by-platform.sh 2
+
+  # =======================================================================
+  # 25. 缓存轮转：actions/cache 有 10G 配额。
+  #     保留同平台最近 2 代（当前 + 上一代）——上一代是 restore-keys 前缀回退的
+  #     目标，删了它回退就失效。只清更早的。
+  # =======================================================================
+  cache-rollover:
+    name: Roll toolchain cache
+    needs: openwrt_core
+    if: ${{ success() && inputs.OpenWrt_CACHE != 'false' && needs.openwrt_core.outputs.cache_key != '' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      CACHE_KEY: ${{ needs.openwrt_core.outputs.cache_key }}
+      CACHE_PREFIX: ${{ needs.openwrt_core.outputs.cache_prefix }}
+    steps:
+      - name: Delete stale toolchain caches (keep latest 2)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          CURRENT=$(gh cache list --repo "$GH_REPO" --key "$CACHE_KEY" --ref "$GITHUB_REF" \
+            --limit 100 --json key --jq '.[].key' 2>/dev/null || true)
+          if ! printf '%s\n' "$CURRENT" | grep -Fxq "$CACHE_KEY"; then
+            echo "当前缓存尚未写入，跳过清理"
+            exit 0
+          fi
+          # 保留：当前正式 key + 上一代正式（前缀回退目标）+ 当前 -early
+          # 其余按创建时间倒序清理，避免 actions/cache 10G 配额被旧代占满
+          gh cache list --repo "$GH_REPO" --key "$CACHE_PREFIX-" --ref "$GITHUB_REF" \
+            --limit 100 --json id,key,createdAt \
+            --jq 'sort_by(.createdAt) | reverse
+                  | (map(select(.key | endswith("-early") | not)) | .[0:2])
+                    + (map(select(.key | endswith("-early"))) | .[0:1])
+                  | map(.key) as $keep
+                  | map(select(.key as $k | $keep | index($k) | not))
+                  | .[] | [.id, .key] | @tsv' 2>/dev/null \
+            | while IFS=$'\t' read -r id key; do
+                [ -n "$id" ] || continue
+                echo "删除过期构建缓存: $key"
+                gh cache delete "$id" --repo "$GH_REPO" \
+                  || echo "warning: 无法删除缓存 $key"
+              done
