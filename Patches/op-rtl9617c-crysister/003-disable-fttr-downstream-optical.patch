@@ -1,0 +1,50 @@
+From: OpenWrt-CI <ci@local>
+Subject: [PATCH] rtl9617c: tyfza1 disable FTTR downstream optical
+
+按内容精确匹配，关闭天邑 TYFZA1 的 FTTR 下行光（FPGA OLT）这一路：
+- 删除 fttr0 端口（port@6），下行光的网口
+- serdes_p6 由 FPGA 模式改为 disabled
+- cane_fpga 节点加 status = "disabled"，驱动不加载、bitstream 不下载
+
+注意：只关下行光。上行 PON（&pon + bosa0 + LED_LOS/PON/PPP_G）完全保留。
+
+---
+diff --git a/target/linux/rtl9617c/dts/rtl9617c-tianyi-tyfza1-2p5g.dts b/target/linux/rtl9617c/dts/rtl9617c-tianyi-tyfza1-2p5g.dts
+index e69de29..bb94c3e 100644
+--- a/target/linux/rtl9617c/dts/rtl9617c-tianyi-tyfza1-2p5g.dts
++++ b/target/linux/rtl9617c/dts/rtl9617c-tianyi-tyfza1-2p5g.dts
+@@ -233,17 +233,6 @@
+ 			phy-handle = <&phy_2p5g>;
+ 			phys = <&serdes_p4>;
+ 		};
+-		port@6 {
+-			reg = <6>;
+-			label = "fttr0";
+-			phy-mode = "2500base-x";
+-			phys = <&serdes_p6>;
+-
+-			fixed-link {
+-				speed = <2500>;
+-				full-duplex;
+-			};
+-		};
+ 	};
+ };
+ 
+@@ -407,12 +396,13 @@
+ };
+ 
+ &serdes_p6 {
+-	realtek,sds-cane-fpga;
++	status = "disabled";
+ };
+ 
+ &soc {
+ 	cane_fpga: cane-fpga@4f4329600 {
+ 		compatible = "realtek,cane-fttr-fpga";
++		status = "disabled";
+ 		reg = <4 0xf4329600 0 0x100>;
+ 		reg-names = "spi";
+ 		clocks = <&apb_clk>;
+-- 
+2.55.0.windows.3
