@@ -1,0 +1,43 @@
+name: uboot-mt798x-yuzhii
+
+on:
+  workflow_dispatch:
+
+#同一平台同时只跑一个构建
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+#CI权限：发布 Release、清理旧运行记录需要写权限
+permissions:
+  contents: write
+  actions: write
+
+#CI任务
+jobs:
+  uboot_config:
+    #调用公用编译核心 Uboot-CORE.yml
+    uses: ./.github/workflows/Uboot-CORE.yml
+    secrets: inherit
+    with:
+      #平台标识（Release tag / 产物前缀）
+      UBOOT_TARGET: uboot-mt798x-yuzhii
+      UBOOT_URL: https://github.com/Yuzhii0718/bl-mt798x-dhcpd.git
+      UBOOT_BRANCH: master
+      #构建脚本（源码内路径）
+      UBOOT_SCRIPT: build.sh
+      #机型名单（每次读取 txt，自动同步上游新机型）
+      UBOOT_BOARDS_FILE: Config/uboot-mt798x-yuzhii-boards.txt
+
+      # ---- 该源码与 an758x/rtl9617c 的差异（Uboot-CORE 通用适配）----
+      # build.sh 用 BOARD=<board> ./build.sh 环境变量传参，不接受位置参数
+      UBOOT_BUILD_STYLE: env
+      # 产物平铺在 output/ 根目录（文件名自带机型），而非 output/<board>/
+      UBOOT_OUTPUT_DIR: output
+      UBOOT_ARTIFACT_GLOB: 'fip-*.bin,bl2-*.img'
+      # failsafe Web UI 的 JS 在构建时压缩，需要 nodejs/npm
+      UBOOT_EXTRA_PKGS: 'nodejs npm'
+      # 上游 release 用 SP2 版本（产物名带 SP2，对应 atf-20260123）；
+      # build.sh 默认 2025，不显式指定会与上游发布版本不一致
+      UBOOT_BUILD_ENV: |
+        VERSION=SP2
