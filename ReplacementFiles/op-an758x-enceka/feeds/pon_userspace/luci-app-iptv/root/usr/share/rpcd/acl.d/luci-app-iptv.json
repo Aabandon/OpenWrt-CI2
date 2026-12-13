@@ -1,0 +1,11 @@
+{
+	"luci-app-iptv": {
+		"description": "Grant IPTV page access to apply its configuration",
+		"write": {
+			"cgi-io": [ "exec" ],
+			"file": {
+				"/usr/libexec/iptv-apply": [ "exec" ]
+			}
+		}
+	}
+}
