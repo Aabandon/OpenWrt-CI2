@@ -71,4 +71,5 @@ jdcloud_re-cp-03
 #xiaomi_ax3000t-an8855
 #xiaomi_wr30u
 #zbt_z8103ax-c
+zhao_7981r128
 #zyxel_ex5700
