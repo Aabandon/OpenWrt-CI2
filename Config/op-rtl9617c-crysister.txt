@@ -24,7 +24,11 @@ CONFIG_PACKAGE_luci-app-rtl9617c-pon=y
 CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2=y
 CONFIG_PACKAGE_luci-app-rtl9617c-pe=y
 # CONFIG_PACKAGE_rtl9617c-pe-offload=y
-CONFIG_PACKAGE_luci-app-fttr=y
+CONFIG_PACKAGE_luci-app-rtl9617c-multiwan=y
+CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2=y
+CONFIG_PACKAGE_luci-app-rtl9617c-fxs=y
+# FTTR / CANE FPGA 已在 DTS 中禁用，相关包与平台后端一并关闭
+# CONFIG_PACKAGE_luci-app-fttrs=y
 
 # -------------------------------- 通用插件---------------- 
 # autocore：首页"系统"信息里显示 CPU / PON / WiFi 温度（tempinfo 由 ReplacementFiles 覆盖）
