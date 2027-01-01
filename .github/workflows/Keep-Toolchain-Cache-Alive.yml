@@ -1,0 +1,87 @@
+name: Keep Toolchain Cache Alive
+
+# actions/cache 的条目 7 天无人访问即回收。CACHE_KEY 形如
+#   toolchain-v3-<平台标识>-<host_fp8>-<commit16>[-early]
+# 这里每 5 天按「平台标识」做一次前缀恢复，刷新 lastAccessedAt。
+# 只恢复不重新保存（restore 会刷新访问时间），耗时几秒。
+# Release 备份无 7 天限制，无需保活；本 workflow 只保 toolchain-v3-*，dl-* 不在范围内。
+#
+# ★ 平台列表自动发现：扫描 .github/workflows/*.yml 中所有带字面值的
+#   `OpenWrt_TARGET: <标识>` —— 这正是各平台 workflow 调用 OpenWrt-CORE 时传的值，
+#   也是 CORE 里 CACHE_TARGET 的来源，因此前缀天然与真实缓存 key 一致。
+#   新增平台只要照常写一行 OpenWrt_TARGET，本文件无需改动。
+#   OpenWrt-CORE.yml 里的 inputs 定义（空值）和 env 定义（${{ ... }}）会被自动过滤。
+
+on:
+  schedule:
+    - cron: '17 3 */5 * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Discover platforms
+        id: gen
+        run: |
+          # 只取「键: 字面值」的行；去掉行尾注释、引号和空白后必须是纯标识符，
+          # 从而排除 CORE 的 inputs 声明（空值）与 env 声明（${{ inputs.* }}）。
+          shopt -s nullglob
+          FILES=(.github/workflows/*.yml .github/workflows/*.yaml)
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "::error::.github/workflows/ 下没有任何 .yml/.yaml"
+            exit 1
+          fi
+          TARGETS="$(grep -hE '^[[:space:]]*OpenWrt_TARGET:' "${FILES[@]}" \
+            | sed -E 's/^[[:space:]]*OpenWrt_TARGET:[[:space:]]*//; s/[[:space:]]*#.*$//; s/[[:space:]]*$//' \
+            | tr -d "\"'" \
+            | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' \
+            | sort -u || true)"
+          if [ -z "$TARGETS" ]; then
+            echo "::error::未发现任何 OpenWrt_TARGET，请检查平台 workflow 是否写了该输入"
+            exit 1
+          fi
+          echo "$TARGETS" | sed 's/^/发现平台:  /'
+          MATRIX="$(printf '%s\n' "$TARGETS" | jq -Rsc 'split("\n") | map(select(length > 0)) | {include: map({name: ., prefix: ("toolchain-v3-" + . + "-")})}')"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+  keepalive:
+    needs: discover
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - name: Touch cache (${{ matrix.name }})
+        id: touch
+        uses: actions/cache/restore@v5
+        with:
+          # 路径随意，关键是命中并访问这条缓存；命中时会自动创建该目录
+          path: .cache-keepalive
+          key: ${{ matrix.prefix }}__never_match__
+          restore-keys: ${{ matrix.prefix }}
+
+      - name: Report
+        if: always()
+        env:
+          NAME: ${{ matrix.name }}
+          MATCHED: ${{ steps.touch.outputs.cache-matched-key }}
+        run: |
+          if [ -n "$MATCHED" ]; then
+            echo "✅ $NAME 已刷新: $MATCHED"
+          else
+            echo "::warning::$NAME 未命中任何缓存（该平台可能暂无缓存，或 prefix 已过时）"
+          fi
